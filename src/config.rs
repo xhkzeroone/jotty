@@ -252,6 +252,8 @@ pub struct WindowConfig {
     pub tab_bar: TabBar,
     /// Whether the tab bar goes above or below the terminal.
     pub tab_bar_position: TabBarPosition,
+    /// Who draws the title bar and borders.
+    pub decorations: Decorations,
 }
 
 /// The limits `Config::sanitize` clamps to, which the settings schema
@@ -291,6 +293,7 @@ impl Default for WindowConfig {
             startup_mode: StartupMode::Windowed,
             tab_bar: TabBar::Auto,
             tab_bar_position: TabBarPosition::Top,
+            decorations: Decorations::Auto,
         }
     }
 }
@@ -322,6 +325,17 @@ pub enum TabBar {
 pub enum TabBarPosition {
     Top,
     Bottom,
+}
+
+/// Who draws a window's title bar and borders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decorations {
+    /// The compositor, or jotty's own frame where it won't.
+    Auto,
+    /// jotty, with the tabs in the title bar and the window buttons beside
+    /// them.
+    Tabs,
 }
 
 /// Which backend draws the window.

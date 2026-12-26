@@ -270,6 +270,12 @@ const STATIC: &[(&str, &str, Kind, &str)] = {
             "Whether the tab bar goes above or below the terminal.",
         ),
         (
+            "window",
+            "decorations",
+            Enum(&["auto", "tabs"]),
+            "tabs puts the tabs in a title bar jotty draws, with the window buttons; auto leaves it to the compositor.",
+        ),
+        (
             "terminal",
             "shell",
             OptStr,

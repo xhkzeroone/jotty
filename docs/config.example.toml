@@ -74,6 +74,11 @@ startup_mode = "windowed"
 tab_bar = "auto"
 # "top" or "bottom".
 tab_bar_position = "top"
+# Who draws the title bar: "auto" leaves it to the compositor (jotty draws
+# a plain one where it won't); "tabs" has jotty draw it, with the tabs in it
+# and the window buttons beside them, as KDE's window decoration places
+# them. The tab bar is then always shown, at the top.
+decorations = "auto"
 
 [terminal]
 # Program to run. When unset: $SHELL, then /bin/sh.

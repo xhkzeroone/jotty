@@ -75,7 +75,18 @@ configured size minus the frame is the terminal's. Pointer events on the
 frame's surfaces (found through their parent surface) go to the frame,
 which answers with a move, resize, window menu, minimize, maximize or
 close. The frame draws, when dirty, just before the renderer commits the
-window. The first configure sets the logical size; the grid size is
+window.
+
+With `window.decorations = "tabs"` the window asks for client-side
+decorations and draws no `AdwaitaFrame`: the tab bar is the title bar
+(`tabs::Layout` with `tabs::Buttons`, read from KDE's `kwinrc`), shown at
+the top while the window isn't fullscreen. Its window buttons act when
+released over, its empty part moves the window, and a band of 6 logical
+pixels along the surface's edges resizes it (`tabs::edge`) unless the
+window is maximized or tiled; the renderers draw the buttons and a 1-pixel
+border with the rest of the bar. The window geometry is then the surface's.
+If the compositor answers with server-side decorations, the window falls
+back to them. The first configure sets the logical size; the grid size is
 `(physical size − 2·padding) / cell size`. With `wp-fractional-scale-v1` and
 `wp-viewporter`, the scale is the compositor's preferred fractional scale:
 the buffer is `round(logical size × scale)` pixels and the viewport maps it

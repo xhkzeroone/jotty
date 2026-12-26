@@ -884,6 +884,153 @@ pub struct TabBarView<'frame> {
     pub labels: &'frame [TabLabel],
     /// What the pointer is over.
     pub hover: Option<tabs::Hit>,
+    /// When the bar is the window's title bar, what its buttons show.
+    pub chrome: Option<Chrome>,
+}
+
+/// The state of a title bar jotty draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chrome {
+    /// The maximize button shows restore.
+    pub maximized: bool,
+    /// The buttons are dimmed while the window isn't focused.
+    pub focused: bool,
+    /// The window button held down.
+    pub pressed: Option<tabs::Button>,
+    /// A thin line goes around the window (not when it is maximized).
+    pub border: bool,
+    /// The window's height in physical pixels, for that line.
+    pub height: u32,
+}
+
+/// Windows 11's and Breeze's reds for the close button under the pointer.
+const WINDOWS_RED: Rgb = Rgb::new(0xc4, 0x2b, 0x1c);
+const BREEZE_RED: Rgb = Rgb::new(0xda, 0x44, 0x53);
+const WHITE: Rgb = Rgb::new(0xff, 0xff, 0xff);
+
+/// A line from `a` to `b`, `width` pixels thick, with its edges smoothed:
+/// each pixel near it gets the part of it the line covers.
+fn segment(batch: &mut Batch, a: (f32, f32), b: (f32, f32), width: f32, color: Rgb) {
+    let half = width / 2.0;
+    let (x0, x1) = (a.0.min(b.0) - half - 1.0, a.0.max(b.0) + half + 1.0);
+    let (y0, y1) = (a.1.min(b.1) - half - 1.0, a.1.max(b.1) + half + 1.0);
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length = (dx * dx + dy * dy).max(f32::EPSILON);
+    let mut y = y0.floor();
+    while y < y1 {
+        let mut x = x0.floor();
+        while x < x1 {
+            let (px, py) = (x + 0.5, y + 0.5);
+            let t = (((px - a.0) * dx + (py - a.1) * dy) / length).clamp(0.0, 1.0);
+            let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
+            let distance = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let coverage = (half + 0.5 - distance).clamp(0.0, 1.0);
+            if coverage > 0.0 {
+                batch.fill(x, y, 1.0, 1.0, color, coverage);
+            }
+            x += 1.0;
+        }
+        y += 1.0;
+    }
+}
+
+/// The outline of a rectangle, `stroke` pixels thick.
+fn outline(batch: &mut Batch, [x, y, w, h]: tabs::Rect, stroke: f32, color: Rgb) {
+    batch.rect(x, y, w, stroke, color);
+    batch.rect(x, y + h - stroke, w, stroke, color);
+    batch.rect(x, y, stroke, h, color);
+    batch.rect(x + w - stroke, y, stroke, h, color);
+}
+
+/// Draws a window button in `slot` as `style` draws it, `hot` under the
+/// pointer, on a bar of `fill`.
+fn draw_window_button(
+    batch: &mut Batch,
+    (button, slot): (tabs::Button, tabs::Rect),
+    (style, scale): (tabs::ButtonStyle, f32),
+    chrome: Chrome,
+    hot: bool,
+    (fill, theme): (Rgb, &Theme),
+) {
+    let [x, y, w, h] = slot;
+    let down = chrome.pressed == Some(button);
+    let mut color = if chrome.focused {
+        theme.foreground
+    } else {
+        mix(theme.foreground, fill, 0.45)
+    };
+    let close = button == tabs::Button::Close;
+    match style {
+        tabs::ButtonStyle::Windows => {
+            if hot || down {
+                let back = match (close, down) {
+                    (true, false) => WINDOWS_RED,
+                    (true, true) => mix(WINDOWS_RED, fill, 0.15),
+                    (false, _) => mix(fill, theme.foreground, if down { 0.14 } else { 0.08 }),
+                };
+                batch.rect(x, y, w, h, back);
+                if close {
+                    color = WHITE;
+                }
+            }
+            let stroke = scale.max(1.0).round();
+            let side = (10.0 * scale).round();
+            let (gx, gy) = (
+                (x + (w - side) / 2.0).round(),
+                (y + (h - side) / 2.0).round(),
+            );
+            match button {
+                tabs::Button::Minimize => {
+                    batch.rect(gx, (gy + side / 2.0).round(), side, stroke, color);
+                }
+                tabs::Button::Maximize if chrome.maximized => {
+                    // Two squares, the one behind showing at the top right.
+                    let small = (side * 0.8).round();
+                    let back = gx + side - small;
+                    batch.rect(back + stroke, gy, small - stroke, stroke, color);
+                    batch.rect(gx + side - stroke, gy, stroke, small - stroke, color);
+                    outline(batch, [gx, gy + side - small, small, small], stroke, color);
+                }
+                tabs::Button::Maximize => outline(batch, [gx, gy, side, side], stroke, color),
+                tabs::Button::Close => {
+                    segment(batch, (gx, gy), (gx + side, gy + side), stroke, color);
+                    segment(batch, (gx + side, gy), (gx, gy + side), stroke, color);
+                }
+            }
+        }
+        tabs::ButtonStyle::Breeze => {
+            // Breeze draws on an 18 by 18 grid, scaled to the button.
+            let size = tabs::BREEZE_BUTTON as f32 * scale;
+            let (bx, by) = (
+                (x + (w - size) / 2.0).round(),
+                (y + (h - size) / 2.0).round(),
+            );
+            if hot || down {
+                let base = if close { BREEZE_RED } else { color };
+                let back = if down { mix(base, fill, 0.25) } else { base };
+                disc(batch, (bx + size / 2.0, by + size / 2.0), size / 2.0, back);
+                color = if close { WHITE } else { fill };
+            }
+            let at = |(px, py): (f32, f32)| (bx + px * scale, by + py * scale);
+            let stroke = 1.15 * scale;
+            let mut lines = |points: &[(f32, f32)]| {
+                for pair in points.windows(2) {
+                    segment(batch, at(pair[0]), at(pair[1]), stroke, color);
+                }
+            };
+            match button {
+                tabs::Button::Minimize => lines(&[(4.0, 7.0), (9.0, 12.0), (14.0, 7.0)]),
+                tabs::Button::Maximize if chrome.maximized => {
+                    lines(&[(4.5, 9.0), (9.0, 4.5), (13.5, 9.0), (9.0, 13.5), (4.5, 9.0)]);
+                }
+                tabs::Button::Maximize => lines(&[(4.0, 11.0), (9.0, 6.0), (14.0, 11.0)]),
+                tabs::Button::Close => {
+                    lines(&[(5.0, 5.0), (13.0, 13.0)]);
+                    lines(&[(13.0, 5.0), (5.0, 13.0)]);
+                }
+            }
+        }
+    }
 }
 
 /// A tab in the tab bar.
@@ -1066,6 +1213,7 @@ fn draw_tab_bar(
         layout,
         labels,
         hover,
+        chrome,
     } = bar;
     let (top, height) = (layout.top as f32, layout.height as f32);
     let fill = bar_color(theme.background);
@@ -1157,6 +1305,29 @@ fn draw_tab_bar(
             layout.new_tab_button,
             m,
             theme.foreground,
+        );
+    }
+    let Some(chrome) = chrome else {
+        return;
+    };
+    for &(button, slot) in &layout.buttons {
+        let hot = hover == Some(tabs::Hit::Window(button));
+        draw_window_button(
+            batch,
+            (button, slot),
+            (layout.button_style, layout.scale),
+            chrome,
+            hot,
+            (fill, theme),
+        );
+    }
+    if chrome.border {
+        let (w, h) = (layout.width as f32, chrome.height as f32);
+        outline(
+            batch,
+            [0.0, 0.0, w, h],
+            line,
+            mix(fill, theme.foreground, 0.22),
         );
     }
 }
@@ -3064,7 +3235,7 @@ mod tests {
     #[test]
     fn tab_bars_show_each_tab() {
         let term = Terminal::new(20, 3, 0);
-        let layout = tabs::Layout::new(3, (1000, 90), 20, 1.0, TabBarPosition::Top);
+        let layout = tabs::Layout::new(3, (1000, 90), 20, 1.0, TabBarPosition::Top, None);
         let label = |text: &str, active, activity| TabLabel {
             text: text.into(),
             active,
@@ -3080,6 +3251,7 @@ mod tests {
             layout: &layout,
             labels: &labels,
             hover: Some(tabs::Hit::Tab(2)),
+            chrome: None,
         });
         let mut glyphs = FakeGlyphs::default();
         let t = theme();
@@ -3103,6 +3275,55 @@ mod tests {
         // The dot of new output in the first tab, where its close button
         // would be.
         assert!(quads.iter().any(|q| q.1 == t.indexed(4).to_f32()));
+    }
+
+    #[test]
+    fn title_bars_draw_the_window_buttons() {
+        let term = Terminal::new(20, 3, 0);
+        let buttons = tabs::Buttons::default();
+        let layout = tabs::Layout::new(1, (1000, 90), 20, 1.0, TabBarPosition::Top, Some(&buttons));
+        let labels = [TabLabel {
+            text: "a".into(),
+            active: true,
+            activity: false,
+        }];
+        let mut f = frame(term.screen());
+        f.tab_bar = Some(TabBarView {
+            layout: &layout,
+            labels: &labels,
+            hover: Some(tabs::Hit::Window(tabs::Button::Close)),
+            chrome: Some(Chrome {
+                maximized: false,
+                focused: true,
+                pressed: None,
+                border: true,
+                height: 90,
+            }),
+        });
+        let t = theme();
+        let batch = build_batch(&f, &t, METRICS, &mut FakeGlyphs::default());
+        let quads: Vec<_> = (0..batch.vertices.len() / QUAD)
+            .map(|i| quad_at(&batch, i))
+            .collect();
+        // Close, at the right end, is red under the pointer.
+        assert!(
+            quads
+                .iter()
+                .any(|q| q.0 == (954.0, 0.0) && q.1 == WINDOWS_RED.to_f32())
+        );
+        // A line goes around the window.
+        let border = mix(bar_color(t.background), t.foreground, 0.22).to_f32();
+        assert!(quads.iter().any(|q| q.0 == (0.0, 89.0) && q.1 == border));
+    }
+
+    #[test]
+    fn segments_cover_the_pixels_they_cross() {
+        let mut batch = Batch::default();
+        segment(&mut batch, (0.0, 0.5), (10.0, 0.5), 1.0, Rgb::new(1, 2, 3));
+        let full = (0..batch.vertices.len() / QUAD)
+            .filter(|&i| alpha_at(&batch, i) == 1.0)
+            .count();
+        assert!(full >= 9, "{full}");
     }
 
     #[test]

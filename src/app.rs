@@ -97,7 +97,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3,
 };
 
-use crate::config::{Config, OutputClick, RendererKind, StartupMode, TabBarPosition};
+use crate::config::{Config, Decorations, OutputClick, RendererKind, StartupMode, TabBarPosition};
 use crate::drop;
 use crate::editor::{self, Position, TempFile};
 use crate::file_marks::{FileMark, FileMarks, MarkRows};
@@ -682,8 +682,20 @@ struct TermWindow {
     tab_bar: Option<tabs::Layout>,
     /// A press on a tab in the bar, which drags it once the pointer moves.
     tab_press: Option<tabs::Press>,
-    /// The pointer is over the tab bar, which shows the arrow.
-    pointer_over_bar: bool,
+    /// What the pointer is over, which decides its shape.
+    pointer_zone: PointerZone,
+    /// The window draws its own title bar, the tab bar, with the window
+    /// buttons (`window.decorations = "tabs"` and the compositor agreed).
+    chrome: bool,
+    /// The buttons that title bar shows, as KDE's decoration places them.
+    buttons: tabs::Buttons,
+    /// The window's state in the last configure: maximized, tiled, ...
+    window_state: WindowState,
+    /// A window button pressed, which acts once released over it.
+    button_press: Option<tabs::Button>,
+    /// When the empty part of the title bar was last clicked, for double
+    /// clicks.
+    last_bar_click: Option<u32>,
     /// What of the tab bar the pointer is over.
     tab_hover: Option<tabs::Hit>,
     /// The tab the close dialog asks about; `None` asks about the window.
@@ -962,6 +974,20 @@ fn spawn_launcher(command: &mut Command) {
     }
 }
 
+/// The window buttons KDE's window decoration shows, for title bars jotty
+/// draws.
+fn title_bar_buttons() -> tabs::Buttons {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let in_kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("KDE"));
+    match config_home {
+        Some(dir) => tabs::Buttons::load(&dir, in_kde),
+        None => tabs::Buttons::default(),
+    }
+}
+
 /// The size of a grid of `cols` by `rows` cells, in the cells and in pixels.
 fn window_size(cols: usize, rows: usize, cell: font::CellMetrics) -> WindowSize {
     let px = |count: usize, size: u32| (count as u32 * size).min(u16::MAX.into()) as u16;
@@ -1122,9 +1148,11 @@ impl TermWindow {
         let size = (cols * cell.width + 2 * pad, lines * cell.height + 2 * pad);
 
         let surface = shared.compositor.create_surface(qh);
-        let window = shared
-            .xdg_shell
-            .create_window(surface, WindowDecorations::RequestServer, qh);
+        let decorations = match config.window.decorations {
+            Decorations::Auto => WindowDecorations::RequestServer,
+            Decorations::Tabs => WindowDecorations::RequestClient,
+        };
+        let window = shared.xdg_shell.create_window(surface, decorations, qh);
         let title_fixed = spawn.title.is_some();
         // Too long a title or application ID would get jotty disconnected.
         let text = |own: Option<String>, default: &String| {
@@ -1222,7 +1250,12 @@ impl TermWindow {
             bar_dirty: false,
             tab_bar: None,
             tab_press: None,
-            pointer_over_bar: false,
+            pointer_zone: PointerZone::Text,
+            chrome: false,
+            buttons: title_bar_buttons(),
+            window_state: WindowState::empty(),
+            button_press: None,
+            last_bar_click: None,
             tab_hover: None,
             closing_tab: None,
             qh: qh.clone(),
@@ -1343,7 +1376,7 @@ impl TermWindow {
 
     /// The height of the tab bar in physical pixels, 0 when it is hidden.
     fn bar_height(&self) -> u32 {
-        if tabs::shown(self.config.window.tab_bar, self.tab_count()) {
+        if self.chrome_shown() || tabs::shown(self.config.window.tab_bar, self.tab_count()) {
             tabs::bar_height(self.renderer.cell().height, self.scale)
         } else {
             0
@@ -1355,6 +1388,7 @@ impl TermWindow {
     fn grid_origin(&self) -> (u32, u32) {
         let pad = self.padding();
         match self.config.window.tab_bar_position {
+            _ if self.chrome_shown() => (pad, pad + self.bar_height()),
             TabBarPosition::Top => (pad, pad + self.bar_height()),
             TabBarPosition::Bottom => (pad, pad),
         }
@@ -1450,6 +1484,19 @@ impl TermWindow {
         shared: &Shared,
         configure: &WindowConfigure,
     ) -> (Option<NonZeroU32>, Option<NonZeroU32>) {
+        self.window_state = configure.state;
+        // The tab bar is the title bar, and the edges resize the window.
+        self.chrome = self.config.window.decorations == Decorations::Tabs
+            && configure.decoration_mode == DecorationMode::Client;
+        if self.chrome {
+            if let Some(frame) = &mut self.frame
+                && !frame.is_hidden()
+            {
+                frame.set_hidden(true);
+            }
+            self.window.set_min_size(Some(self.min_size));
+            return configure.new_size;
+        }
         if configure.decoration_mode == DecorationMode::Server {
             if let Some(frame) = &mut self.frame
                 && !frame.is_hidden()
@@ -2171,6 +2218,13 @@ impl TermWindow {
                 layout,
                 labels: &labels,
                 hover: self.tab_hover,
+                chrome: self.chrome_shown().then(|| renderer::Chrome {
+                    maximized: self.window_state.contains(WindowState::MAXIMIZED),
+                    focused: self.focused,
+                    pressed: self.button_press,
+                    border: self.resizable_by_edges(),
+                    height: self.physical_size().1,
+                }),
             }),
         };
         // The frame's subsurfaces are synced: what it commits shows with
@@ -4546,6 +4600,15 @@ impl TermWindow {
         let theme = Theme::from_config(new);
         let tab_bar = |c: &Config| (c.window.tab_bar, c.window.tab_bar_position);
         relayout |= tab_bar(old) != tab_bar(new);
+        if old.window.decorations != new.window.decorations {
+            // The configure that answers lays the window out again.
+            self.window
+                .request_decoration_mode(Some(match new.window.decorations {
+                    Decorations::Auto => DecorationMode::Server,
+                    Decorations::Tabs => DecorationMode::Client,
+                }));
+        }
+        self.buttons = title_bar_buttons();
         for tab in std::iter::once(&mut self.tab).chain(&mut self.others) {
             let screen = tab.term.screen_mut();
             screen.set_default_colors(theme.default_colors());
@@ -5634,6 +5697,7 @@ impl WindowHandler for App {
             return;
         };
         let size_before = window.size;
+        let bar_before = window.bar_height();
         window.suspended = configure.state.contains(WindowState::SUSPENDED);
         let (width, height) = window.decorate(shared, &configure);
         if let Some(w) = width {
@@ -5643,7 +5707,8 @@ impl WindowHandler for App {
             window.size.1 = h.get();
         }
         window.set_window_geometry();
-        let unchanged = window.configured && window.size == size_before;
+        let unchanged =
+            window.configured && window.size == size_before && window.bar_height() == bar_before;
         window.configured = true;
         // Focus and state changes are configures too, with the same size.
         if unchanged {
@@ -6022,7 +6087,7 @@ impl TermWindow {
         match &event.kind {
             PointerEventKind::Enter { .. } => {
                 self.pointer_inside = true;
-                let icon = if self.pointer_over_bar {
+                let icon = if self.pointer_zone == PointerZone::Bar {
                     CursorIcon::Default
                 } else {
                     CursorIcon::Text
@@ -6681,6 +6746,7 @@ impl TermWindow {
             cell.height,
             self.scale,
             self.config.window.tab_bar_position,
+            self.chrome_shown().then_some(&self.buttons),
         );
         let active = self.active;
         let labels = self
@@ -6700,21 +6766,20 @@ impl TermWindow {
         Some((layout, labels))
     }
 
-    /// A button press at `pos` (surface-local): whether the tab bar took it.
-    fn tab_bar_press(&mut self, button: u32, pos: (f64, f64)) -> bool {
-        let Some(layout) = &self.tab_bar else {
-            return false;
-        };
-        let pixel = (pos.0 * self.scale, pos.1 * self.scale);
-        let Some(hit) = layout.hit(pixel) else {
-            return false;
-        };
+    /// A button press at `pos` (surface-local) on the tab bar.
+    fn tab_bar_press(
+        &mut self,
+        shared: &Shared,
+        (button, serial, time): (u32, u32, u32),
+        hit: tabs::Hit,
+        pos: (f64, f64),
+    ) {
         let ids = self.tab_ids();
         match (button, hit) {
             (BTN_LEFT, tabs::Hit::Tab(i)) => {
                 self.show_tab(i);
                 self.tab_press = Some(tabs::Press {
-                    x: pixel.0,
+                    x: pos.0 * self.scale,
                     scale: self.scale,
                     dragging: false,
                 });
@@ -6724,28 +6789,105 @@ impl TermWindow {
                 self.request_close_tab(ids[i]);
             }
             (BTN_LEFT, tabs::Hit::NewTab) => self.new_tab(),
+            // Clicked once released over the same button.
+            (BTN_LEFT, tabs::Hit::Window(window_button)) => {
+                self.button_press = Some(window_button);
+                self.request_redraw();
+            }
+            // In a title bar, the empty part moves the window, a double
+            // click maximizes it and the right button shows its menu.
+            (BTN_LEFT, tabs::Hit::Bar) if self.chrome_shown() => {
+                let double = self
+                    .last_bar_click
+                    .is_some_and(|last| time.wrapping_sub(last) <= DOUBLE_CLICK_MS);
+                if double {
+                    self.last_bar_click = None;
+                    self.toggle_maximized();
+                } else {
+                    self.last_bar_click = Some(time);
+                    self.frame_action(shared, serial, FrameAction::Move);
+                }
+            }
+            (BTN_RIGHT, tabs::Hit::Bar | tabs::Hit::NewTab) if self.chrome_shown() => {
+                let at = (pos.0 as i32, pos.1 as i32);
+                self.frame_action(shared, serial, FrameAction::ShowMenu(at.0, at.1));
+            }
             _ => {}
         }
-        true
     }
 
-    /// A pointer event for the tab bar: presses and wheel turns on it, and
-    /// motion and the release while a tab is pressed. Returns whether it
-    /// was the bar's.
+    /// Maximizes the window, or gives it back its size if it is.
+    fn toggle_maximized(&self) {
+        if self.window_state.contains(WindowState::MAXIMIZED) {
+            self.window.unset_maximized();
+        } else {
+            self.window.set_maximized();
+        }
+    }
+
+    /// Does what a window button released over does.
+    fn window_button(&mut self, button: tabs::Button) {
+        match button {
+            tabs::Button::Minimize => self.window.set_minimized(),
+            tabs::Button::Maximize => self.toggle_maximized(),
+            tabs::Button::Close => self.request_close(),
+        }
+    }
+
+    /// Whether the window shows the title bar jotty draws: it asked for it
+    /// and got it, and isn't fullscreen.
+    fn chrome_shown(&self) -> bool {
+        self.chrome && !self.window_state.contains(WindowState::FULLSCREEN)
+    }
+
+    /// Whether the pointer at the window's edges resizes it, as a title bar
+    /// jotty draws needs.
+    fn resizable_by_edges(&self) -> bool {
+        let fixed = WindowState::MAXIMIZED
+            | WindowState::FULLSCREEN
+            | WindowState::TILED_LEFT
+            | WindowState::TILED_RIGHT
+            | WindowState::TILED_TOP
+            | WindowState::TILED_BOTTOM;
+        self.chrome_shown() && !self.window_state.intersects(fixed)
+    }
+
+    /// What of the window the pointer at `pos` (surface-local) is over:
+    /// an edge that resizes it, the tab bar, or the terminal.
+    fn pointer_zone(&self, pos: (f64, f64)) -> (PointerZone, Option<tabs::Hit>) {
+        let busy = self.tab.selecting
+            || !self.tab.held_buttons.is_empty()
+            || self.tab_press.is_some()
+            || self.button_press.is_some();
+        if !busy
+            && self.resizable_by_edges()
+            && let Some(edge) = tabs::edge((f64::from(self.size.0), f64::from(self.size.1)), pos)
+        {
+            return (PointerZone::Edge(edge), None);
+        }
+        let pixel = (pos.0 * self.scale, pos.1 * self.scale);
+        match self.tab_bar.as_ref().and_then(|layout| layout.hit(pixel)) {
+            Some(hit) => (PointerZone::Bar, Some(hit)),
+            None => (PointerZone::Text, None),
+        }
+    }
+
+    /// A pointer event for the tab bar and the edges that resize the
+    /// window: presses and wheel turns on them, and motion and the release
+    /// while a tab or a window button is pressed. Returns whether it was
+    /// theirs.
     fn tab_bar_event(
         &mut self,
         shared: &mut Shared,
         conn: &Connection,
         event: &PointerEvent,
     ) -> bool {
-        let pixel = (event.position.0 * self.scale, event.position.1 * self.scale);
         let leaving = matches!(event.kind, PointerEventKind::Leave { .. });
-        let hit = self
-            .tab_bar
-            .as_ref()
-            .and_then(|layout| layout.hit(pixel))
-            .filter(|_| !leaving);
-        let over = hit.is_some();
+        let (zone, hit) = if leaving {
+            (PointerZone::Text, None)
+        } else {
+            self.pointer_zone(event.position)
+        };
         // Hover shows close buttons and highlights, as long as no tab is
         // being dragged.
         let hover = hit.filter(|_| self.tab_press.is_none_or(|p| !p.dragging));
@@ -6753,13 +6895,22 @@ impl TermWindow {
             self.tab_hover = hover;
             self.request_redraw();
         }
-        // The arrow over the bar, the text cursor over the terminal.
-        if over != self.pointer_over_bar && !leaving {
-            self.pointer_over_bar = over;
-            let icon = if over {
-                CursorIcon::Default
-            } else {
-                self.text_cursor()
+        if leaving {
+            // The compositor took the pointer, to move or resize the
+            // window, say: no release comes.
+            self.pointer_zone = PointerZone::Text;
+            self.tab_press = None;
+            if self.button_press.take().is_some() {
+                self.request_redraw();
+            }
+            return false;
+        }
+        if zone != self.pointer_zone {
+            self.pointer_zone = zone;
+            let icon = match zone {
+                PointerZone::Text => self.text_cursor(),
+                PointerZone::Bar => CursorIcon::Default,
+                PointerZone::Edge(edge) => edge_cursor(edge),
             };
             if let Some(pointer) = &shared.pointer
                 && let Err(e) = pointer.set_cursor(conn, icon)
@@ -6767,27 +6918,52 @@ impl TermWindow {
                 log::debug!("cannot set cursor: {e}");
             }
         }
-        if leaving {
-            self.pointer_over_bar = false;
-        }
         match &event.kind {
             PointerEventKind::Motion { .. } if self.tab_press.is_some() => {
                 self.tab_bar_motion(event.position)
             }
+            PointerEventKind::Motion { .. } if self.button_press.is_some() => true,
             PointerEventKind::Release { button, .. }
                 if *button == BTN_LEFT && self.tab_press.is_some() =>
             {
                 self.tab_press = None;
                 true
             }
+            PointerEventKind::Release { button, .. }
+                if *button == BTN_LEFT && self.button_press.is_some() =>
+            {
+                let pressed = self
+                    .button_press
+                    .take()
+                    .expect("checked by the match guard");
+                if hit == Some(tabs::Hit::Window(pressed)) {
+                    self.window_button(pressed);
+                }
+                self.request_redraw();
+                true
+            }
+            PointerEventKind::Press { button, serial, .. }
+                if *button == BTN_LEFT
+                    && let PointerZone::Edge(edge) = zone =>
+            {
+                shared.last_serial = *serial;
+                self.frame_action(shared, *serial, FrameAction::Resize(resize_edge(edge)));
+                true
+            }
             PointerEventKind::Press { .. } | PointerEventKind::Axis { .. }
-                if !over || self.close_dialog.is_some() =>
+                if zone != PointerZone::Bar || self.close_dialog.is_some() =>
             {
                 false
             }
-            PointerEventKind::Press { button, serial, .. } => {
+            PointerEventKind::Press {
+                button,
+                serial,
+                time,
+            } => {
                 shared.last_serial = *serial;
-                self.tab_bar_press(*button, event.position)
+                let hit = hit.expect("the bar zone has a hit");
+                self.tab_bar_press(shared, (*button, *serial, *time), hit, event.position);
+                true
             }
             PointerEventKind::Axis { vertical, .. } => {
                 // Wheel notches step through the tabs; a touchpad's
@@ -6818,6 +6994,42 @@ impl TermWindow {
             }
         }
         true
+    }
+}
+
+/// What of a window the pointer is over, for the shape it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerZone {
+    Text,
+    Bar,
+    Edge(tabs::Edge),
+}
+
+/// The pointer's shape over an edge that resizes the window.
+fn edge_cursor(edge: tabs::Edge) -> CursorIcon {
+    match edge {
+        tabs::Edge::Top => CursorIcon::NResize,
+        tabs::Edge::Bottom => CursorIcon::SResize,
+        tabs::Edge::Left => CursorIcon::WResize,
+        tabs::Edge::Right => CursorIcon::EResize,
+        tabs::Edge::TopLeft => CursorIcon::NwResize,
+        tabs::Edge::TopRight => CursorIcon::NeResize,
+        tabs::Edge::BottomLeft => CursorIcon::SwResize,
+        tabs::Edge::BottomRight => CursorIcon::SeResize,
+    }
+}
+
+/// The edge a window frame resizes by, for [`TermWindow::frame_action`].
+fn resize_edge(edge: tabs::Edge) -> ResizeEdge {
+    match edge {
+        tabs::Edge::Top => ResizeEdge::Top,
+        tabs::Edge::Bottom => ResizeEdge::Bottom,
+        tabs::Edge::Left => ResizeEdge::Left,
+        tabs::Edge::Right => ResizeEdge::Right,
+        tabs::Edge::TopLeft => ResizeEdge::TopLeft,
+        tabs::Edge::TopRight => ResizeEdge::TopRight,
+        tabs::Edge::BottomLeft => ResizeEdge::BottomLeft,
+        tabs::Edge::BottomRight => ResizeEdge::BottomRight,
     }
 }
 

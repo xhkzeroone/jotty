@@ -7,6 +7,7 @@ CHANGELOG
 
 - Windows have tabs, each with its own shell, history, selection, search and vi mode. Ctrl+Shift+T opens one in the current directory, Ctrl+Shift+W closes it, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PageUp and Ctrl+PageDown switch, Alt+1 to Alt+9 go to a tab and Ctrl+Shift+PageUp and PageDown move it
 - A tab bar shows the tabs once a window has two, with each program's title, a mark on tabs with new output and a `+` button. Click a tab to show it, middle click to close it and drag it to move it. Change when it shows with `window.tab_bar` and where with `window.tab_bar_position`
+- With `window.decorations = "tabs"`, the tabs go in the title bar, which jotty draws with the minimize, maximize and close buttons where KDE's window decoration puts them, in the style of Breeze or Windows 11. Drag the bar to move the window, double click it to maximize it and drag the window's edges to resize it
 
 ### Changes
 

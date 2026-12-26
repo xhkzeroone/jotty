@@ -27,7 +27,7 @@ Each page of this guide shows the options of one topic:
 | `[font]`, `[colors]`, the look of `[window]` | [Appearance](appearance.md) |
 | `[terminal]` | [Terminal](terminal.md) |
 | `[keybinds]` | [Keybinds](keybinds.md) |
-| The tab bar in `[window]` | [Tabs](tabs.md) |
+| The tab bar and `decorations` in `[window]` | [Tabs](tabs.md) |
 | `[url]`, `[files]` | [Links and files](links-and-files.md) |
 | `[hints]` | [Hints](hints.md) |
 | Notifications in `[window]` | [Notifications](notifications.md) |
