@@ -50,6 +50,18 @@ pub enum Action {
     /// Label links and other useful text on the screen, to pick one with
     /// the keyboard.
     Hints,
+    /// Open a tab in the current working directory.
+    NewTab,
+    /// Close the tab shown (asking first if a program runs in it).
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    /// Move the tab shown one place left or right.
+    MoveTabLeft,
+    MoveTabRight,
+    /// Show the tab at this place, counted from 0; past the last one, the
+    /// last one.
+    GoToTab(u8),
 }
 
 impl Action {
@@ -72,6 +84,10 @@ impl Action {
             | Action::FontLarger
             | Action::FontSmaller
             | Action::FontReset
+            | Action::NextTab
+            | Action::PreviousTab
+            | Action::MoveTabLeft
+            | Action::MoveTabRight
             // Falls through to the program (Ctrl+C) once nothing is selected.
             | Action::CopyOrInterrupt => true,
             Action::Copy
@@ -82,11 +98,14 @@ impl Action {
             | Action::ReloadConfig
             | Action::CopyLastOutput
             | Action::OpenLastOutput
-            | Action::Hints => false,
+            | Action::Hints
+            | Action::NewTab
+            | Action::CloseTab
+            | Action::GoToTab(_) => false,
         }
     }
 
-    const ALL: [(&'static str, Action); 21] = [
+    const ALL: [(&'static str, Action); 36] = [
         ("copy", Action::Copy),
         ("copy_or_interrupt", Action::CopyOrInterrupt),
         ("paste", Action::Paste),
@@ -108,6 +127,21 @@ impl Action {
         ("copy_last_output", Action::CopyLastOutput),
         ("open_last_output", Action::OpenLastOutput),
         ("hints", Action::Hints),
+        ("new_tab", Action::NewTab),
+        ("close_tab", Action::CloseTab),
+        ("next_tab", Action::NextTab),
+        ("previous_tab", Action::PreviousTab),
+        ("move_tab_left", Action::MoveTabLeft),
+        ("move_tab_right", Action::MoveTabRight),
+        ("tab_1", Action::GoToTab(0)),
+        ("tab_2", Action::GoToTab(1)),
+        ("tab_3", Action::GoToTab(2)),
+        ("tab_4", Action::GoToTab(3)),
+        ("tab_5", Action::GoToTab(4)),
+        ("tab_6", Action::GoToTab(5)),
+        ("tab_7", Action::GoToTab(6)),
+        ("tab_8", Action::GoToTab(7)),
+        ("tab_9", Action::GoToTab(8)),
     ];
 
     fn from_name(name: &str) -> Option<Action> {
@@ -128,8 +162,8 @@ impl Action {
             Action::ScrollPageDown => &["shift+page_down"],
             Action::ScrollToTop => &["shift+home"],
             Action::ScrollToBottom => &["shift+end"],
-            Action::ScrollToPrevPrompt => &["ctrl+shift+page_up"],
-            Action::ScrollToNextPrompt => &["ctrl+shift+page_down"],
+            Action::ScrollToPrevPrompt => &["ctrl+shift+up"],
+            Action::ScrollToNextPrompt => &["ctrl+shift+down"],
             Action::FontLarger => &["ctrl+plus", "ctrl+equal", "ctrl+kp_add", "ctrl+wheel_up"],
             Action::FontSmaller => &["ctrl+minus", "ctrl+kp_subtract", "ctrl+wheel_down"],
             Action::FontReset => &["ctrl+0", "ctrl+kp_0"],
@@ -138,6 +172,22 @@ impl Action {
             Action::ViMode => &["ctrl+shift+space"],
             Action::ReloadConfig => &["ctrl+shift+r"],
             Action::Hints => &["ctrl+shift+e"],
+            Action::NewTab => &["ctrl+shift+t"],
+            Action::CloseTab => &["ctrl+shift+w"],
+            Action::NextTab => &["ctrl+tab", "ctrl+page_down"],
+            Action::PreviousTab => &["ctrl+shift+tab", "ctrl+page_up"],
+            Action::MoveTabLeft => &["ctrl+shift+page_up"],
+            Action::MoveTabRight => &["ctrl+shift+page_down"],
+            Action::GoToTab(0) => &["alt+1"],
+            Action::GoToTab(1) => &["alt+2"],
+            Action::GoToTab(2) => &["alt+3"],
+            Action::GoToTab(3) => &["alt+4"],
+            Action::GoToTab(4) => &["alt+5"],
+            Action::GoToTab(5) => &["alt+6"],
+            Action::GoToTab(6) => &["alt+7"],
+            Action::GoToTab(7) => &["alt+8"],
+            Action::GoToTab(8) => &["alt+9"],
+            Action::GoToTab(_) => &[],
         }
     }
 }
@@ -468,6 +518,9 @@ mod tests {
                     | Action::CopyLastOutput
                     | Action::OpenLastOutput
                     | Action::Hints
+                    | Action::NewTab
+                    | Action::CloseTab
+                    | Action::GoToTab(_)
             );
             assert_eq!(action.repeats(), !one_shot, "{action:?}");
         }
@@ -567,11 +620,11 @@ mod tests {
             Some(Action::ScrollPageUp)
         );
         assert_eq!(
-            k.lookup(Keysym::Page_Up, None, CTRL_SHIFT),
+            k.lookup(Keysym::Up, None, CTRL_SHIFT),
             Some(Action::ScrollToPrevPrompt)
         );
         assert_eq!(
-            k.lookup(Keysym::Page_Down, None, CTRL_SHIFT),
+            k.lookup(Keysym::Down, None, CTRL_SHIFT),
             Some(Action::ScrollToNextPrompt)
         );
         assert_eq!(
@@ -581,6 +634,53 @@ mod tests {
         // Ctrl+C and plain keys go to the program.
         assert_eq!(k.lookup(Keysym::c, Some(Keysym::c), CTRL), None);
         assert_eq!(k.lookup(Keysym::Page_Up, None, NONE), None);
+    }
+
+    #[test]
+    fn tab_defaults() {
+        let k = Keybinds::default();
+        let alt = Modifiers { alt: true, ..NONE };
+        let find = |keysym, base, mods| k.lookup(keysym, base, mods);
+        assert_eq!(
+            find(Keysym::T, Some(Keysym::t), CTRL_SHIFT),
+            Some(Action::NewTab)
+        );
+        assert_eq!(
+            find(Keysym::W, Some(Keysym::w), CTRL_SHIFT),
+            Some(Action::CloseTab)
+        );
+        assert_eq!(find(Keysym::Tab, None, CTRL), Some(Action::NextTab));
+        // Shift+Tab is ISO_Left_Tab, on the Tab key.
+        assert_eq!(
+            find(Keysym::ISO_Left_Tab, Some(Keysym::Tab), CTRL_SHIFT),
+            Some(Action::PreviousTab)
+        );
+        assert_eq!(find(Keysym::Page_Down, None, CTRL), Some(Action::NextTab));
+        assert_eq!(find(Keysym::Page_Up, None, CTRL), Some(Action::PreviousTab));
+        assert_eq!(
+            find(Keysym::Page_Up, None, CTRL_SHIFT),
+            Some(Action::MoveTabLeft)
+        );
+        assert_eq!(
+            find(Keysym::Page_Down, None, CTRL_SHIFT),
+            Some(Action::MoveTabRight)
+        );
+        assert_eq!(
+            find(Keysym::_1, Some(Keysym::_1), alt),
+            Some(Action::GoToTab(0))
+        );
+        assert_eq!(
+            find(Keysym::_9, Some(Keysym::_9), alt),
+            Some(Action::GoToTab(8))
+        );
+        let k = binds("tab_1 = [\"super+1\"]\nnew_tab = []").unwrap();
+        let logo = Modifiers { logo: true, ..NONE };
+        assert_eq!(
+            k.lookup(Keysym::_1, Some(Keysym::_1), logo),
+            Some(Action::GoToTab(0))
+        );
+        assert_eq!(k.lookup(Keysym::_1, Some(Keysym::_1), alt), None);
+        assert_eq!(k.lookup(Keysym::T, Some(Keysym::t), CTRL_SHIFT), None);
     }
 
     #[test]

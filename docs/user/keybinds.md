@@ -9,12 +9,17 @@
 | Middle click | Paste the last selected text |
 | Shift+PageUp / PageDown | Scroll the history by a page |
 | Shift+Home / End | Jump to the top or bottom of the history |
-| Ctrl+Shift+PageUp / PageDown | Scroll to the previous or next prompt (needs [shell integration](shell-integration.md)) |
+| Ctrl+Shift+Up / Down | Scroll to the previous or next prompt (needs [shell integration](shell-integration.md)) |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Larger, smaller or default font size |
 | Ctrl+Shift+F | [Search](search-and-vi-mode.md#search) the history |
 | Ctrl+Shift+Space | [Vi mode](search-and-vi-mode.md#vi-mode) |
 | Ctrl+Shift+E | [Hints](hints.md) |
 | Ctrl+Shift+N | New window in the current directory |
+| Ctrl+Shift+T | New [tab](tabs.md) in the current directory |
+| Ctrl+Shift+W | Close the tab |
+| Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / PageUp | Next or previous tab |
+| Alt+1 … Alt+9 | Go to the first to ninth tab |
+| Ctrl+Shift+PageUp / PageDown | Move the tab left or right |
 | Ctrl+Shift+R | Reload the config |
 | Ctrl+click | [Open a link or file](links-and-files.md) |
 | Ctrl+drag | [Drag a file](links-and-files.md#dragging-files-out) into another application |
@@ -47,7 +52,7 @@ new_window = ["shift+return"]
 | `scroll_line_up`, `scroll_line_down` | none | Scroll the history by a line |
 | `scroll_page_up`, `scroll_page_down` | `shift+page_up`, `shift+page_down` | Scroll the history by a page |
 | `scroll_to_top`, `scroll_to_bottom` | `shift+home`, `shift+end` | Jump to the top or bottom of the history |
-| `scroll_to_prev_prompt`, `scroll_to_next_prompt` | `ctrl+shift+page_up`, `ctrl+shift+page_down` | Scroll to the previous or next prompt |
+| `scroll_to_prev_prompt`, `scroll_to_next_prompt` | `ctrl+shift+up`, `ctrl+shift+down` | Scroll to the previous or next prompt |
 | `font_larger` | `ctrl+plus`, `ctrl+equal`, `ctrl+kp_add`, `ctrl+wheel_up` | Larger font |
 | `font_smaller` | `ctrl+minus`, `ctrl+kp_subtract`, `ctrl+wheel_down` | Smaller font |
 | `font_reset` | `ctrl+0`, `ctrl+kp_0` | Default font size |
@@ -55,6 +60,12 @@ new_window = ["shift+return"]
 | `vi_mode` | `ctrl+shift+space` | Turn vi mode on or off |
 | `hints` | `ctrl+shift+e` | Show hints |
 | `new_window` | `ctrl+shift+n` | New window in the current directory |
+| `new_tab` | `ctrl+shift+t` | New tab in the current directory |
+| `close_tab` | `ctrl+shift+w` | Close the tab shown, asking first if a program runs in it |
+| `next_tab` | `ctrl+tab`, `ctrl+page_down` | Show the next tab |
+| `previous_tab` | `ctrl+shift+tab`, `ctrl+page_up` | Show the previous tab |
+| `move_tab_left`, `move_tab_right` | `ctrl+shift+page_up`, `ctrl+shift+page_down` | Move the tab shown one place |
+| `tab_1` … `tab_9` | `alt+1` … `alt+9` | Show the first to ninth tab (past the last, the last one) |
 | `reload_config` | `ctrl+shift+r` | Reload the config |
 | `copy_last_output` | none | Copy the last command's output |
 | `open_last_output` | none | Open the last command's output in your editor |

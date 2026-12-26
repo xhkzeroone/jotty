@@ -3,6 +3,15 @@ CHANGELOG
 
 ## Unreleased
 
+### Features
+
+- Windows have tabs, each with its own shell, history, selection, search and vi mode. Ctrl+Shift+T opens one in the current directory, Ctrl+Shift+W closes it, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PageUp and Ctrl+PageDown switch, Alt+1 to Alt+9 go to a tab and Ctrl+Shift+PageUp and PageDown move it
+- A tab bar shows the tabs once a window has two, with each program's title, a mark on tabs with new output and a `+` button. Click a tab to show it, middle click to close it and drag it to move it. Change when it shows with `window.tab_bar` and where with `window.tab_bar_position`
+
+### Changes
+
+- Scrolling to the previous or next prompt moved to Ctrl+Shift+Up and Ctrl+Shift+Down, as Ctrl+Shift+PageUp and PageDown now move tabs
+
 ## 2.7.0
 
 ### Features

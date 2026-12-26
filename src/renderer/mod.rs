@@ -17,7 +17,7 @@ use std::rc::Rc;
 use atlas::Atlas;
 
 use crate::color::Rgb;
-use crate::config::Config;
+use crate::config::{Config, TabBarPosition};
 use crate::file_marks::FileMarks;
 use crate::font::{self, CellMetrics, Fonts, Style};
 use crate::hints::Hints;
@@ -25,6 +25,7 @@ use crate::ime::Preedit;
 use crate::search::{Matched, Matches};
 use crate::selection::{Point, Selection};
 use crate::shape::{Shaped, ShapedGlyph};
+use crate::tabs;
 use crate::terminal::graphics::{self, PLACEHOLDER, PlaceholderCell};
 use crate::terminal::scroll_region::{Orientation, Rect};
 use crate::terminal::{Cell, Color, CursorShape, DefaultColors, Flags, Screen, Underline};
@@ -871,6 +872,293 @@ pub struct Frame<'frame> {
     pub cursor_blinked_off: bool,
     /// Blinking text (SGR 5 and 6) is in its off phase.
     pub text_blinked_off: bool,
+    /// The tab bar, when it is shown.
+    pub tab_bar: Option<TabBarView<'frame>>,
+}
+
+/// What the tab bar shows.
+#[derive(Debug, Clone, Copy)]
+pub struct TabBarView<'frame> {
+    pub layout: &'frame tabs::Layout,
+    /// The tabs in the layout, in order.
+    pub labels: &'frame [TabLabel],
+    /// What the pointer is over.
+    pub hover: Option<tabs::Hit>,
+}
+
+/// A tab in the tab bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabLabel {
+    /// Its text, already cut to fit.
+    pub text: String,
+    /// It is the tab shown.
+    pub active: bool,
+    /// Output came in it while it wasn't shown.
+    pub activity: bool,
+}
+
+/// `a` moved towards `b` by `t`, from 0 to 1.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let channel = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Rgb::new(channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b))
+}
+
+/// The tab bar's color for a terminal of `background`: a little darker,
+/// as Windows 11 draws its title bars.
+fn bar_color(background: Rgb) -> Rgb {
+    let [r, g, b] = [background.r, background.g, background.b].map(u32::from);
+    let dark = r * 299 + g * 587 + b * 114 < 128_000;
+    if dark {
+        let darker = |c: u8| (f32::from(c) * 0.72) as u8;
+        Rgb::new(
+            darker(background.r),
+            darker(background.g),
+            darker(background.b),
+        )
+    } else {
+        Rgb::new(
+            background.r.saturating_sub(18),
+            background.g.saturating_sub(16),
+            background.b.saturating_sub(12),
+        )
+    }
+}
+
+/// Fills the pixel row at `y` from `x0` to `x1`, which may fall inside
+/// pixels: those get the part of `alpha` they are covered by.
+fn span(batch: &mut Batch, y: f32, (x0, x1): (f32, f32), color: Rgb, alpha: f32) {
+    if x1 <= x0 {
+        return;
+    }
+    let (inner0, inner1) = (x0.ceil(), x1.floor());
+    if inner1 < inner0 {
+        // Within one pixel.
+        batch.fill(x0.floor(), y, 1.0, 1.0, color, alpha * (x1 - x0));
+        return;
+    }
+    if inner0 > x0 {
+        batch.fill(inner0 - 1.0, y, 1.0, 1.0, color, alpha * (inner0 - x0));
+    }
+    if inner1 > inner0 {
+        batch.fill(inner0, y, inner1 - inner0, 1.0, color, alpha);
+    }
+    if x1 > inner1 {
+        batch.fill(inner1, y, 1.0, 1.0, color, alpha * (x1 - inner1));
+    }
+}
+
+/// How far a circle of radius `r` is from the side of its square at a
+/// row `v` pixels from its center.
+fn arc_inset(r: f32, v: f32) -> f32 {
+    r - (r * r - v * v).max(0.0).sqrt()
+}
+
+/// A rectangle with corners of radius `r`: those at the top when `top`,
+/// at the bottom when `bottom`.
+fn rounded_rect(
+    batch: &mut Batch,
+    [x, y, w, h]: tabs::Rect,
+    r: f32,
+    (top, bottom): (bool, bool),
+    color: Rgb,
+    alpha: f32,
+) {
+    let r = r.min(w / 2.0).min(h / 2.0).floor();
+    let rows = h as u32;
+    let r_rows = r as u32;
+    let first = if top { r_rows } else { 0 };
+    let last = if bottom {
+        rows.saturating_sub(r_rows)
+    } else {
+        rows
+    };
+    if last > first {
+        batch.fill(x, y + first as f32, w, (last - first) as f32, color, alpha);
+    }
+    for i in 0..r_rows {
+        let inset = arc_inset(r, r - (i as f32 + 0.5));
+        if top {
+            span(
+                batch,
+                y + i as f32,
+                (x + inset, x + w - inset),
+                color,
+                alpha,
+            );
+        }
+        if bottom {
+            let row = y + h - 1.0 - i as f32;
+            span(batch, row, (x + inset, x + w - inset), color, alpha);
+        }
+    }
+}
+
+/// The curved feet that join the card of the tab shown to the terminal,
+/// outside its left and right edges: `edge` is the card's side towards the
+/// terminal, which is below it when `down`.
+fn tab_feet(
+    batch: &mut Batch,
+    (left, right): (f32, f32),
+    edge: f32,
+    r: f32,
+    down: bool,
+    color: Rgb,
+    alpha: f32,
+) {
+    for i in 0..r as u32 {
+        // Rows from the one farthest from the terminal.
+        let v = i as f32 + 0.5;
+        let reach = r - (r * r - v * v).max(0.0).sqrt();
+        let y = if down {
+            edge - r + i as f32
+        } else {
+            edge + r - 1.0 - i as f32
+        };
+        span(batch, y, (left - reach, left), color, alpha);
+        span(batch, y, (right, right + reach), color, alpha);
+    }
+}
+
+/// A disc of radius `r` around `(cx, cy)`.
+fn disc(batch: &mut Batch, (cx, cy): (f32, f32), r: f32, color: Rgb) {
+    let top = (cy - r).floor();
+    for i in 0..(2.0 * r).ceil() as u32 + 1 {
+        let y = top + i as f32;
+        let v = y + 0.5 - cy;
+        if v.abs() >= r {
+            continue;
+        }
+        let half = (r * r - v * v).sqrt();
+        span(batch, y, (cx - half, cx + half), color, 1.0);
+    }
+}
+
+/// A glyph centered in `rect`, which is drawn as if in a cell.
+fn centered_glyph(
+    batch: &mut Batch,
+    glyphs: &mut impl GlyphCache,
+    c: char,
+    [x, y, w, h]: tabs::Rect,
+    m: CellMetrics,
+    color: Rgb,
+) {
+    if let Some(glyph) = glyphs.glyph(c, Style::Regular, false) {
+        let gx = (x + (w - m.width as f32) / 2.0).round();
+        let gy = (y + (h - m.height as f32) / 2.0).round();
+        batch.glyph(gx, gy, &glyph, color);
+    }
+}
+
+/// Draws the tab bar as Windows 11 does: the bar a little darker than the
+/// terminal, the tab shown a card of the terminal's background with
+/// rounded corners and feet joining the terminal, the others text on the
+/// bar with lines between them, a close button on the tab shown and the
+/// one under the pointer, a dot where it would be on tabs with new output,
+/// and a `+`.
+fn draw_tab_bar(
+    batch: &mut Batch,
+    bar: TabBarView,
+    theme: &Theme,
+    m: CellMetrics,
+    glyphs: &mut impl GlyphCache,
+) {
+    let TabBarView {
+        layout,
+        labels,
+        hover,
+    } = bar;
+    let (top, height) = (layout.top as f32, layout.height as f32);
+    let fill = bar_color(theme.background);
+    let hovered = mix(fill, theme.foreground, 0.08);
+    let pressed_close = mix(fill, theme.foreground, 0.14);
+    let separator = mix(fill, theme.foreground, 0.18);
+    let dim = mix(theme.foreground, fill, 0.25);
+    let (r, line) = (layout.radius, layout.line);
+    let down = layout.position == TabBarPosition::Top;
+    batch.fill(0.0, top, layout.width as f32, height, fill, theme.opacity);
+    let hover_tab = match hover {
+        Some(tabs::Hit::Tab(i) | tabs::Hit::Close(i)) => Some(i),
+        _ => None,
+    };
+    for (i, (rect, label)) in layout.tabs.iter().zip(labels).enumerate() {
+        let [x, y, w, h] = rect.card;
+        let hot = hover_tab == Some(i);
+        if label.active {
+            rounded_rect(
+                batch,
+                rect.card,
+                r,
+                (down, !down),
+                theme.background,
+                theme.opacity,
+            );
+            let edge = if down { y + h } else { y };
+            tab_feet(
+                batch,
+                (x, x + w),
+                edge,
+                r,
+                down,
+                theme.background,
+                theme.opacity,
+            );
+        } else if hot {
+            let inset = (2.0 * line, 3.0 * line);
+            let card = [
+                x + inset.0,
+                y + inset.1,
+                w - 2.0 * inset.0,
+                h - 2.0 * inset.1,
+            ];
+            rounded_rect(batch, card, r - line, (true, true), hovered, 1.0);
+        } else if labels.get(i + 1).is_some_and(|next| !next.active) && i + 1 < layout.tabs.len() {
+            // A line between two tabs not shown.
+            let inset = (h / 4.0).round();
+            batch.rect(x + w - line, y + inset, line, h - 2.0 * inset, separator);
+        }
+        let color = if label.active { theme.foreground } else { dim };
+        let text_y = (y + (h - m.height as f32) / 2.0).round();
+        let cells = ((rect.text.end - rect.text.start) / m.width as f32).max(0.0) as usize;
+        draw_text(
+            batch,
+            glyphs,
+            &label.text,
+            (Style::Regular, color),
+            0..cells,
+            (rect.text.start, text_y, m.width as f32),
+        );
+        let close = rect.close;
+        let center = (close[0] + close[2] / 2.0, close[1] + close[3] / 2.0);
+        let show_close = layout.closable && (label.active || hot);
+        if show_close {
+            if hover == Some(tabs::Hit::Close(i)) {
+                rounded_rect(batch, close, 4.0 * line, (true, true), pressed_close, 1.0);
+            }
+            centered_glyph(batch, glyphs, '×', close, m, color);
+        } else if label.activity {
+            disc(batch, center, 3.5 * line, theme.indexed(4));
+        }
+    }
+    if hover == Some(tabs::Hit::NewTab) {
+        rounded_rect(
+            batch,
+            layout.new_tab_button,
+            5.0 * line,
+            (true, true),
+            hovered,
+            1.0,
+        );
+    }
+    if layout.new_tab[0] + layout.new_tab[2] <= layout.width as f32 {
+        centered_glyph(
+            batch,
+            glyphs,
+            '+',
+            layout.new_tab_button,
+            m,
+            theme.foreground,
+        );
+    }
 }
 
 /// The width of a beam cursor for a line `stroke` pixels thick.
@@ -1385,6 +1673,9 @@ pub fn build(
         draw_search_bar(overlay, text, frame, theme, m, glyphs);
     } else if let Some(preedit) = frame.preedit {
         draw_preedit(overlay, preedit, frame, theme, cursor_color, m, glyphs);
+    }
+    if let Some(bar) = frame.tab_bar {
+        draw_tab_bar(overlay, bar, theme, m, glyphs);
     }
     if let Some(lines) = frame.dialog {
         draw_dialog(overlay, lines, frame, theme, m, glyphs);
@@ -1978,6 +2269,7 @@ mod tests {
             dialog: None,
             cursor_blinked_off: false,
             text_blinked_off: false,
+            tab_bar: None,
         }
     }
 
@@ -2767,6 +3059,83 @@ mod tests {
             text.map(|(&(c, style), i)| (c, style, quad_at(&batch, i).0))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn tab_bars_show_each_tab() {
+        let term = Terminal::new(20, 3, 0);
+        let layout = tabs::Layout::new(3, (1000, 90), 20, 1.0, TabBarPosition::Top);
+        let label = |text: &str, active, activity| TabLabel {
+            text: text.into(),
+            active,
+            activity,
+        };
+        let labels = [
+            label("ab", false, true),
+            label("cd", true, false),
+            label("ef", false, false),
+        ];
+        let mut f = frame(term.screen());
+        f.tab_bar = Some(TabBarView {
+            layout: &layout,
+            labels: &labels,
+            hover: Some(tabs::Hit::Tab(2)),
+        });
+        let mut glyphs = FakeGlyphs::default();
+        let t = theme();
+        let batch = build_batch(&f, &t, METRICS, &mut glyphs);
+        let drawn: Vec<char> = glyphs.0.iter().map(|g| g.0).collect();
+        // The tab shown and the one under the pointer have close buttons.
+        assert!(drawn.ends_with(&['a', 'b', 'c', 'd', '×', 'e', 'f', '×', '+']));
+        let quads: Vec<_> = (0..batch.vertices.len() / QUAD)
+            .map(|i| quad_at(&batch, i))
+            .collect();
+        // The bar, darker than the background, across the window.
+        let bar = bar_color(t.background);
+        assert!(
+            quads
+                .iter()
+                .any(|q| q.0 == (0.0, 0.0) && q.1 == bar.to_f32())
+        );
+        // The card of the tab shown, below its rounded top.
+        let card = t.background.to_f32();
+        assert!(quads.iter().any(|q| q.0 == (246.0, 13.0) && q.1 == card));
+        // The dot of new output in the first tab, where its close button
+        // would be.
+        assert!(quads.iter().any(|q| q.1 == t.indexed(4).to_f32()));
+    }
+
+    #[test]
+    fn rounded_corners_cover_part_of_their_pixels() {
+        let mut batch = Batch::default();
+        rounded_rect(
+            &mut batch,
+            [0.0, 0.0, 20.0, 10.0],
+            4.0,
+            (true, false),
+            Rgb::new(1, 2, 3),
+            1.0,
+        );
+        let quads: Vec<_> = (0..batch.vertices.len() / QUAD)
+            .map(|i| (quad_at(&batch, i).0, alpha_at(&batch, i)))
+            .collect();
+        // The body below the corners, opaque.
+        assert_eq!(quads[0], ((0.0, 4.0), 1.0));
+        // The top row starts inside a pixel, partly covered.
+        let first = quads.iter().find(|q| q.0.1 == 0.0).unwrap();
+        assert!(first.0.0 >= 1.0 && first.1 < 1.0);
+    }
+
+    #[test]
+    fn bars_are_darker_than_the_background() {
+        assert_eq!(
+            bar_color(Rgb::new(0x18, 0x18, 0x18)),
+            Rgb::new(0x11, 0x11, 0x11)
+        );
+        assert_eq!(
+            bar_color(Rgb::new(0xff, 0xff, 0xff)),
+            Rgb::new(0xed, 0xef, 0xf3)
+        );
     }
 
     #[test]

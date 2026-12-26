@@ -258,6 +258,18 @@ const STATIC: &[(&str, &str, Kind, &str)] = {
             "Open new windows maximized or fullscreen. Applies to new windows.",
         ),
         (
+            "window",
+            "tab_bar",
+            Enum(&["auto", "always", "never"]),
+            "When to show the tab bar; auto shows it once a window has two tabs.",
+        ),
+        (
+            "window",
+            "tab_bar_position",
+            Enum(&["top", "bottom"]),
+            "Whether the tab bar goes above or below the terminal.",
+        ),
+        (
             "terminal",
             "shell",
             OptStr,

@@ -248,6 +248,10 @@ pub struct WindowConfig {
     pub lines: u16,
     /// Whether new windows open as they are, maximized or fullscreen.
     pub startup_mode: StartupMode,
+    /// When to show the tab bar.
+    pub tab_bar: TabBar,
+    /// Whether the tab bar goes above or below the terminal.
+    pub tab_bar_position: TabBarPosition,
 }
 
 /// The limits `Config::sanitize` clamps to, which the settings schema
@@ -285,6 +289,8 @@ impl Default for WindowConfig {
             columns: 80,
             lines: 24,
             startup_mode: StartupMode::Windowed,
+            tab_bar: TabBar::Auto,
+            tab_bar_position: TabBarPosition::Top,
         }
     }
 }
@@ -297,6 +303,25 @@ pub enum StartupMode {
     Windowed,
     Maximized,
     Fullscreen,
+}
+
+/// When a window shows its tab bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabBar {
+    Always,
+    /// Once the window has two tabs or more.
+    Auto,
+    /// Never; the tabs are still there, and the keys switch between them.
+    Never,
+}
+
+/// Where the tab bar goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TabBarPosition {
+    Top,
+    Bottom,
 }
 
 /// Which backend draws the window.

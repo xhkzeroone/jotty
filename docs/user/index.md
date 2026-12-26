@@ -31,6 +31,8 @@ jotty reloads the config when you save it, so changes show up at once.
   or open a command's output
 - [Notifications](notifications.md): from programs, and when long commands
   finish
+- [Tabs](tabs.md): several terminals in one window, each with its own
+  history, selection, search and vi mode
 - [Single instance](single-instance.md): open new windows in the jotty
   already running
 - Transparency, blur, and a [CPU or GPU renderer](appearance.md#renderer)

@@ -68,6 +68,12 @@ lines = 24
 # "windowed" opens new windows at the size above; "maximized" and
 # "fullscreen" ask the compositor to open them maximized or fullscreen.
 startup_mode = "windowed"
+# When to show the tab bar: "auto" once a window has two tabs or more,
+# "always", or "never" (the tabs are still there; the keys switch between
+# them). Its colors come from [colors].
+tab_bar = "auto"
+# "top" or "bottom".
+tab_bar_position = "top"
 
 [terminal]
 # Program to run. When unset: $SHELL, then /bin/sh.
@@ -155,8 +161,8 @@ scroll_to_bottom = ["shift+end"]
 # the first one, to the top of the history, and past the last one, back to
 # the bottom (the shell must mark its prompts with OSC 133; see the shell
 # integration docs).
-scroll_to_prev_prompt = ["ctrl+shift+page_up"]
-scroll_to_next_prompt = ["ctrl+shift+page_down"]
+scroll_to_prev_prompt = ["ctrl+shift+up"]
+scroll_to_next_prompt = ["ctrl+shift+down"]
 font_larger = ["ctrl+plus", "ctrl+equal", "ctrl+kp_add", "ctrl+wheel_up"]
 font_smaller = ["ctrl+minus", "ctrl+kp_subtract", "ctrl+wheel_down"]
 font_reset = ["ctrl+0", "ctrl+kp_0"]
@@ -181,6 +187,25 @@ open_last_output = []
 # pick one, then Ctrl+C copies it, Ctrl+O opens it, Ctrl+I inserts it and
 # Enter opens it (or copies what can't be opened).
 hints = ["ctrl+shift+e"]
+# Tabs: open one in the current directory of the shell, close the one shown
+# (asking first if a program runs in it), show the next or previous one,
+# move the one shown left or right, or show the first to ninth one (past
+# the last tab, the last one).
+new_tab = ["ctrl+shift+t"]
+close_tab = ["ctrl+shift+w"]
+next_tab = ["ctrl+tab", "ctrl+page_down"]
+previous_tab = ["ctrl+shift+tab", "ctrl+page_up"]
+move_tab_left = ["ctrl+shift+page_up"]
+move_tab_right = ["ctrl+shift+page_down"]
+tab_1 = ["alt+1"]
+tab_2 = ["alt+2"]
+tab_3 = ["alt+3"]
+tab_4 = ["alt+4"]
+tab_5 = ["alt+5"]
+tab_6 = ["alt+6"]
+tab_7 = ["alt+7"]
+tab_8 = ["alt+8"]
+tab_9 = ["alt+9"]
 
 [url]
 # Ctrl+click opens the link under the pointer: a hyperlink a program set

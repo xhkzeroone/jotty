@@ -30,6 +30,7 @@ nav:
       - Search and vi mode: user/search-and-vi-mode.md
       - Shell integration: user/shell-integration.md
       - Notifications: user/notifications.md
+      - Tabs: user/tabs.md
       - Single instance: user/single-instance.md
       - Known issues: user/known-issues.md
   - Changelog: changelog.md

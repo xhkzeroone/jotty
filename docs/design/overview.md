@@ -50,6 +50,7 @@ quads once per frame, drawn with OpenGL ES or on the CPU.
 | `drop.rs` | What a drop into a window types: the dropped files as shell words | no |
 | `editor.rs` | Opening text in the user's editor, through a temporary file | no |
 | `percent.rs` | Percent-decoding of URIs and D-Bus addresses | no |
+| `tabs.rs` | The tab bar's layout and what the pointer is over in it, tab labels, moving tabs | no |
 | `hints.rs` | Hints: the links, paths, hashes and addresses on the screen, their labels, and picking one by typing | no |
 | `search.rs` | Finding text in the scrollback and on screen | no |
 | `vi.rs` | Vi mode: cursor motions, visual modes, yanking | no |

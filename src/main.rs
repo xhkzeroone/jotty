@@ -25,6 +25,7 @@ mod search;
 mod selection;
 mod settings;
 mod shape;
+mod tabs;
 mod terminal;
 mod terminfo;
 mod text;

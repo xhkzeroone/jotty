@@ -18,6 +18,27 @@ up or the compositor asks; jotty exits after the last one, with that
 window's exit status. Each window loads its own fonts and glyph atlas;
 the font files' mappings and fontconfig's configuration are shared.
 
+**Tabs.** A window's terminals are its tabs. A `Tab` holds what belongs
+to one child: the terminal, the pty with its reader thread, loop sources
+and image decoding, and what follows its text (selection, search, vi
+mode, hints, marks, the mouse reports under way). `TermWindow` keeps the
+tab shown in `tab` and the others in `others`, in their order with the
+shown one left out, and `active` is its place; the rest of `TermWindow`
+(surface, renderer, frame, size, focus, input method) is shared. Code
+that works on a tab not shown, such as reading its output, swaps it into
+`tab` for the time being (`TermWindow::with_tab`), with `background` set:
+nothing draws then and the window title stays, but output marks the tab's
+activity and its title goes to the bar, which is redrawn. Loop sources
+carry the window's and the tab's ids. Showing another tab swaps it in,
+sends the focus change to programs that asked for focus events, sets the
+window title and redraws; moving the tab shown only changes `active`. A
+resize goes to every tab. When a tab's child hangs up the tab closes, and
+the last one closes the window. The bar (`tabs.rs` lays it out, the
+renderer draws it as quads like the rest of the frame, so both backends
+show it) takes `tabs::bar_height` above or below the grid, which
+`grid_origin` and `grid_size` leave out, along with the cell under the
+pointer and the input method's cursor rectangle.
+
 **Single instance.** With `--single-instance`, `main.rs` calls
 `instance::start` before connecting to Wayland. Under a lock file
 (`flock`), so that two jottys starting at once take turns, it connects to

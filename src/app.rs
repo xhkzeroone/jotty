@@ -97,7 +97,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3,
 };
 
-use crate::config::{Config, OutputClick, RendererKind, StartupMode};
+use crate::config::{Config, OutputClick, RendererKind, StartupMode, TabBarPosition};
 use crate::drop;
 use crate::editor::{self, Position, TempFile};
 use crate::file_marks::{FileMark, FileMarks, MarkRows};
@@ -118,6 +118,7 @@ use crate::pty_reader::PtyReader;
 use crate::renderer::{self, Frame, Renderer, Theme, gl, software};
 use crate::search::{self, Direction, Matches};
 use crate::selection::{self, Point, Selection, Unit};
+use crate::tabs;
 use crate::terminal::graphics::{Decode, Decoded};
 use crate::terminal::scroll_region::{self, Follow, FollowSteps, RegionMove};
 use crate::terminal::{
@@ -543,37 +544,24 @@ struct Shared {
     ime_focus: Option<WindowId>,
 }
 
-/// The state of one terminal window: its Wayland objects, the terminal and
-/// the child behind it, input, selection and rendering.
-struct TermWindow {
-    id: WindowId,
-    qh: QueueHandle<App>,
-    loop_handle: LoopHandle<'static, App>,
-    config: Rc<Config>,
-    /// Frames in a row that failed to draw.
-    draw_failures: u32,
-    /// Present once the compositor agreed to blur behind the window.
-    blur: Option<ExtBackgroundEffectSurfaceV1>,
+/// Identifies a tab within its window, for loop sources that refer back to
+/// it after it may have moved or closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabId(u32);
 
-    // Declared before `window` so the EGL surface is destroyed before the
-    // wl_surface it renders to.
-    renderer: Renderer,
-    /// The title bar and borders, while the compositor wants client-side
-    /// decorations. Declared before `window`: its subsurfaces are children
-    /// of the window's surface.
-    frame: Option<AdwaitaFrame<App>>,
-    window: Window,
-    /// The smallest size of the terminal area, in logical pixels.
-    min_size: (u32, u32),
-    /// The window title, also for a decorations frame created later and
-    /// notifications without one.
+/// One tab of a window: a terminal and the child behind it, with the state
+/// that goes with what it shows (selection, search, vi mode, hints).
+struct Tab {
+    id: TabId,
+    /// The title the program last set (OSC 0 and 2), empty if none.
     title: String,
-    /// Programs can't change the title (`--title`).
-    title_fixed: bool,
-    app_id: String,
+    /// The child hung up: the tab is to close.
+    exit: bool,
+    /// Output came while the tab wasn't shown.
+    activity: bool,
     term: Terminal,
     pty: Pty,
-    /// The loop source woken by `pty_reader`, removed when the window
+    /// The loop source woken by `pty_reader`, removed when the tab
     /// closes.
     pty_source: Option<RegistrationToken>,
     pty_reader: PtyReader,
@@ -584,65 +572,15 @@ struct TermWindow {
     /// and the output read after it, which waits, and the pty source with
     /// it.
     paused_output: Option<(u64, Vec<u8>)>,
-    /// What the file system said of the paths hints or file marks asked
-    /// about, looked up off the event loop (see [`TermWindow::look_up`]).
-    fs_lookups: HashMap<PathBuf, Option<FileKind>>,
-    /// The request waiting for file system lookups, and the job that
-    /// answers it; the job of an older request may be running instead.
-    fs_wait: Option<(u64, FsWait)>,
-    fs_jobs: u64,
-    /// Whether a lookup thread is running. There is one at most, as one
-    /// stuck on a dead mount never returns.
-    fs_busy: bool,
     /// The number of the last image decoding job.
     decode_jobs: u64,
     /// The loop source writing what the pty couldn't take yet, if any.
     pty_writer: Option<RegistrationToken>,
-    /// The moves regions made in the output being handled, kept to reuse
-    /// its room.
-    region_moves: Vec<RegionMove>,
-    /// The buffers of the selected rows' fingerprints, kept to reuse their
-    /// room between reads.
-    live_rows: selection::LiveRows,
-    /// The same for the file marks.
-    mark_rows: MarkRows,
-
-    /// Window size in logical pixels and the scale factor, which is
-    /// fractional with wp-fractional-scale.
-    size: (u32, u32),
-    scale: f64,
-    /// With fractional scaling, the buffer is drawn at the scaled size and
-    /// the viewport maps it back to the logical size.
-    viewport: Option<WpViewport>,
-    fractional_scale: Option<WpFractionalScaleV1>,
-    font_points: f32,
-    configured: bool,
-    /// The screen changed and needs drawing.
-    dirty: bool,
-    /// A frame callback is outstanding; drawing waits for it.
-    frame_pending: bool,
-    /// A frame callback was asked for by a draw that failed, and is due
-    /// with the next commit.
-    frame_callback_uncommitted: bool,
     /// When the program started a synchronized update that is still open.
     /// Which one, by its number, and whether it has taken too long.
     sync_hold: Option<(u64, bool)>,
-    /// The window is to close.
-    exit: bool,
     /// The child's side of the pty is gone.
     pty_closed: bool,
-
-    focused: bool,
-    /// Whether the window has had keyboard focus yet.
-    ever_focused: bool,
-    /// The compositor says the window can't be seen (minimized, on another
-    /// workspace or covered).
-    suspended: bool,
-    /// A clipboard write (OSC 52) that came before the window first had
-    /// keyboard focus, done when it gets it: compositors only take a
-    /// selection with the serial of an input event the window received.
-    pending_clipboard_write: Option<ClipboardWrite>,
-    pointer_pos: (f64, f64),
     scroll_accum: Accumulated,
     /// The smooth scroll of wheel notches in progress, if any.
     glide: Option<Glide>,
@@ -670,6 +608,136 @@ struct TermWindow {
     /// The last path checked for a hovered link, with its working
     /// directory and what it resolved to; checking touches the file system.
     resolved_path: Option<ResolvedPath>,
+    /// The cell the pointer was last checked for a link in.
+    hover_cell: Option<Point>,
+    /// Runs a command given to jotty rather than the shell.
+    runs_command: bool,
+    /// A cell marked by Shift+click; the next Shift+click selects from it.
+    shift_mark: Option<Point>,
+    /// Files and directories marked with Ctrl+right click or drag, to
+    /// drag out together.
+    file_marks: FileMarks,
+    /// Where the current Ctrl+right press started marking.
+    mark_sweep: Option<Point>,
+    /// The file the program was given to read (`Spawn::temp_file`), kept
+    /// only to be removed when the tab goes.
+    _temp_file: Option<TempFile>,
+    /// The current left press was a Shift+click (it marks a cell unless
+    /// it becomes a drag).
+    shift_press: bool,
+    /// Time, cell and count (1-3) of the last left click, to detect double
+    /// and triple clicks.
+    last_click: Option<(u32, Point, u8)>,
+    /// The current left press was a Ctrl+press: on a file or directory it
+    /// becomes a drag once the pointer moves, on a link it opens it unless
+    /// the pointer moves.
+    ctrl_press: Option<CtrlPress>,
+}
+
+/// The state of one terminal window: its Wayland objects, its tabs, input
+/// and rendering.
+///
+/// The tab shown is `tab`; the others wait in `others`, in their order with
+/// the shown one left out, which goes at `active`. Code that works on a tab
+/// the window doesn't show swaps it into `tab` for the time being
+/// ([`TermWindow::with_tab`]), so that everything works on `tab`.
+struct TermWindow {
+    id: WindowId,
+    tab: Tab,
+    others: Vec<Tab>,
+    /// The place of `tab` among all tabs.
+    active: usize,
+    next_tab: u32,
+    /// `tab` is a tab swapped in while it isn't shown: nothing draws it or
+    /// shows its title.
+    background: bool,
+    /// The tab bar's layout in the last frame drawn, for clicks.
+    tab_bar: Option<tabs::Layout>,
+    /// A press on a tab in the bar, which drags it once the pointer moves.
+    tab_press: Option<tabs::Press>,
+    /// The pointer is over the tab bar, which shows the arrow.
+    pointer_over_bar: bool,
+    /// What of the tab bar the pointer is over.
+    tab_hover: Option<tabs::Hit>,
+    /// The tab the close dialog asks about; `None` asks about the window.
+    closing_tab: Option<TabId>,
+    /// A tab not shown changed its title or had output: the bar needs
+    /// drawing.
+    bar_dirty: bool,
+    qh: QueueHandle<App>,
+    loop_handle: LoopHandle<'static, App>,
+    config: Rc<Config>,
+    /// Frames in a row that failed to draw.
+    draw_failures: u32,
+    /// Present once the compositor agreed to blur behind the window.
+    blur: Option<ExtBackgroundEffectSurfaceV1>,
+
+    // Declared before `window` so the EGL surface is destroyed before the
+    // wl_surface it renders to.
+    renderer: Renderer,
+    /// The title bar and borders, while the compositor wants client-side
+    /// decorations. Declared before `window`: its subsurfaces are children
+    /// of the window's surface.
+    frame: Option<AdwaitaFrame<App>>,
+    window: Window,
+    /// The smallest size of the terminal area, in logical pixels.
+    min_size: (u32, u32),
+    /// The window title, also for a decorations frame created later and
+    /// notifications without one.
+    title: String,
+    /// Programs can't change the title (`--title`).
+    title_fixed: bool,
+    app_id: String,
+    /// What the file system said of the paths hints or file marks asked
+    /// about, looked up off the event loop (see [`TermWindow::look_up`]).
+    fs_lookups: HashMap<PathBuf, Option<FileKind>>,
+    /// The request waiting for file system lookups, and the job that
+    /// answers it; the job of an older request may be running instead.
+    fs_wait: Option<(u64, FsWait)>,
+    fs_jobs: u64,
+    /// Whether a lookup thread is running. There is one at most, as one
+    /// stuck on a dead mount never returns.
+    fs_busy: bool,
+    /// The moves regions made in the output being handled, kept to reuse
+    /// its room.
+    region_moves: Vec<RegionMove>,
+    /// The buffers of the selected rows' fingerprints, kept to reuse their
+    /// room between reads.
+    live_rows: selection::LiveRows,
+    /// The same for the file marks.
+    mark_rows: MarkRows,
+
+    /// Window size in logical pixels and the scale factor, which is
+    /// fractional with wp-fractional-scale.
+    size: (u32, u32),
+    scale: f64,
+    /// With fractional scaling, the buffer is drawn at the scaled size and
+    /// the viewport maps it back to the logical size.
+    viewport: Option<WpViewport>,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    font_points: f32,
+    configured: bool,
+    /// The screen changed and needs drawing.
+    dirty: bool,
+    /// A frame callback is outstanding; drawing waits for it.
+    frame_pending: bool,
+    /// A frame callback was asked for by a draw that failed, and is due
+    /// with the next commit.
+    frame_callback_uncommitted: bool,
+    /// The window is to close.
+    exit: bool,
+
+    focused: bool,
+    /// Whether the window has had keyboard focus yet.
+    ever_focused: bool,
+    /// The compositor says the window can't be seen (minimized, on another
+    /// workspace or covered).
+    suspended: bool,
+    /// A clipboard write (OSC 52) that came before the window first had
+    /// keyboard focus, done when it gets it: compositors only take a
+    /// selection with the serial of an input event the window received.
+    pending_clipboard_write: Option<ClipboardWrite>,
+    pointer_pos: (f64, f64),
     /// Whether a path for a hovered link is being checked, off the event
     /// loop. There is one check at most, as one stuck on a dead mount
     /// never returns.
@@ -677,8 +745,6 @@ struct TermWindow {
     /// Whether the compositor was asked for attention since the window
     /// was last focused: once is enough, and a bell per byte isn't.
     attention_requested: bool,
-    /// The cell the pointer was last checked for a link in.
-    hover_cell: Option<Point>,
     /// When a link was last clicked.
     last_link_click: Option<u32>,
     pointer_inside: bool,
@@ -696,8 +762,6 @@ struct TermWindow {
     notice: Option<(String, Instant)>,
     /// Whether the timer that takes the notice down runs.
     notice_timer: bool,
-    /// Runs a command given to jotty rather than the shell.
-    runs_command: bool,
     /// The dialog that asks whether to close the window, while it is up.
     close_dialog: Option<Vec<String>>,
     /// The key that took the dialog down, until another is pressed: its
@@ -706,26 +770,6 @@ struct TermWindow {
     /// The cursor last set over the decorations frame, to set it only
     /// when it changes.
     frame_cursor: Option<CursorIcon>,
-    /// A cell marked by Shift+click; the next Shift+click selects from it.
-    shift_mark: Option<Point>,
-    /// Files and directories marked with Ctrl+right click or drag, to
-    /// drag out together.
-    file_marks: FileMarks,
-    /// Where the current Ctrl+right press started marking.
-    mark_sweep: Option<Point>,
-    /// The file the program was given to read (`Spawn::temp_file`), kept
-    /// only to be removed when the window goes.
-    _temp_file: Option<TempFile>,
-    /// The current left press was a Shift+click (it marks a cell unless
-    /// it becomes a drag).
-    shift_press: bool,
-    /// Time, cell and count (1-3) of the last left click, to detect double
-    /// and triple clicks.
-    last_click: Option<(u32, Point, u8)>,
-    /// The current left press was a Ctrl+press: on a file or directory it
-    /// becomes a drag once the pointer moves, on a link it opens it unless
-    /// the pointer moves.
-    ctrl_press: Option<CtrlPress>,
 
     /// The seat's text input, while the input method works in this window.
     text_input: Option<ZwpTextInputV3>,
@@ -922,6 +966,113 @@ fn exit_code(status: ExitStatus) -> u8 {
     }
 }
 
+/// What a tab runs, and where.
+#[derive(Default)]
+struct TabSpawn {
+    /// Program and arguments to run instead of the shell.
+    command: Option<Vec<OsString>>,
+    cwd: Option<PathBuf>,
+    env: Option<Vec<(OsString, OsString)>>,
+    temp_file: Option<TempFile>,
+}
+
+/// Starts a tab's child in a grid of `(cols, rows)` cells of `cell`, with
+/// the loop source that reads its output; `ids` are its window's and its
+/// own.
+fn open_tab(
+    loop_handle: &LoopHandle<'static, App>,
+    config: &Config,
+    (window, id): (WindowId, TabId),
+    spawn: TabSpawn,
+    (cols, rows): (usize, usize),
+    cell: font::CellMetrics,
+) -> Result<Tab, Box<dyn Error>> {
+    let runs_command = spawn.command.is_some();
+    let (program, args) = match spawn.command {
+        Some(command) => {
+            let mut command = command.into_iter();
+            let program = command.next().ok_or("the command is empty")?;
+            (program, command.collect())
+        }
+        None => (
+            config
+                .terminal
+                .shell
+                .clone()
+                .unwrap_or_else(crate::pty::default_shell)
+                .into(),
+            Vec::new(),
+        ),
+    };
+    let term = crate::terminfo::resolve(&config.terminal.term, &crate::terminfo::search_dirs());
+    log::info!("TERM={} (terminfo: {:?})", term.name, term.terminfo);
+    // The pixel size of the grid, from which programs work out the cell
+    // size for images.
+    let pty = Pty::spawn(
+        &program,
+        &args,
+        &term,
+        window_size(cols, rows, cell),
+        spawn.cwd.as_deref(),
+        spawn.env.as_deref(),
+    )
+    .map_err(|e| format!("cannot run {program:?}: {e}"))?;
+    let (wake, woken) = ping::make_ping()?;
+    let pty_reader = PtyReader::spawn(pty.fd().try_clone_to_owned()?, wake)
+        .map_err(|e| format!("cannot read the pty: {e}"))?;
+    let pty_source = loop_handle
+        .insert_source(woken, move |(), &mut (), app| {
+            app.with_tab(window, id, TermWindow::read_pty);
+        })
+        .map_err(|e| format!("cannot watch the pty: {e}"))?;
+
+    let mut term = Terminal::new(cols, rows, config.terminal.scrollback);
+    term.screen_mut()
+        .set_default_colors(Theme::from_config(config).default_colors());
+    term.screen_mut()
+        .set_default_cursor_style(cursor_style(config));
+    term.screen_mut().set_cell_size(cell.width, cell.height);
+    Ok(Tab {
+        id,
+        title: String::new(),
+        exit: false,
+        activity: false,
+        term,
+        pty,
+        pty_source: Some(pty_source),
+        pty_reader,
+        pty_output: Vec::new(),
+        paused_output: None,
+        decode_jobs: 0,
+        pty_writer: None,
+        sync_hold: None,
+        pty_closed: false,
+        scroll_accum: Accumulated::default(),
+        glide: None,
+        held_buttons: Vec::new(),
+        mouse_cell: None,
+        detail: DetailedMouse::default(),
+        selection: None,
+        selecting: false,
+        search: None,
+        search_view: None,
+        last_search: None,
+        vi: None,
+        hints: None,
+        hovered_link: None,
+        resolved_path: None,
+        hover_cell: None,
+        runs_command,
+        shift_mark: None,
+        file_marks: FileMarks::default(),
+        mark_sweep: None,
+        _temp_file: spawn.temp_file,
+        shift_press: false,
+        last_click: None,
+        ctrl_press: None,
+    })
+}
+
 impl TermWindow {
     /// Creates a window and starts its child.
     fn open(shared: &mut Shared, id: WindowId, spawn: Spawn) -> Result<Self, Box<dyn Error>> {
@@ -1016,61 +1167,36 @@ impl TermWindow {
             )?)),
         };
 
-        let runs_command = spawn.command.is_some();
-        let (program, args) = match spawn.command {
-            Some(command) => {
-                let mut command = command.into_iter();
-                let program = command.next().ok_or("the command is empty")?;
-                (program, command.collect())
-            }
-            None => (
-                config
-                    .terminal
-                    .shell
-                    .clone()
-                    .unwrap_or_else(crate::pty::default_shell)
-                    .into(),
-                Vec::new(),
-            ),
-        };
-        // The pixel size of the grid, from which programs work out the cell
-        // size for images.
-        let window_size = window_size(cols as usize, lines as usize, cell);
         if let (Some(activation), Some(token)) = (&shared.activation, spawn.activation_token) {
             activation.activate::<App>(window.wl_surface(), token);
         }
-        let term = crate::terminfo::resolve(&config.terminal.term, &crate::terminfo::search_dirs());
-        log::info!("TERM={} (terminfo: {:?})", term.name, term.terminfo);
-        let pty = Pty::spawn(
-            &program,
-            &args,
-            &term,
-            window_size,
-            spawn.cwd.as_deref(),
-            spawn.env.as_deref(),
-        )
-        .map_err(|e| format!("cannot run {program:?}: {e}"))?;
-        let (wake, woken) = ping::make_ping()?;
-        let pty_reader = PtyReader::spawn(pty.fd().try_clone_to_owned()?, wake)
-            .map_err(|e| format!("cannot read the pty: {e}"))?;
-        let pty_source = shared
-            .loop_handle
-            .insert_source(woken, move |(), &mut (), app| {
-                if let Some((shared, window)) = app.split(id) {
-                    window.read_pty(shared);
-                }
-            })
-            .map_err(|e| format!("cannot watch the pty: {e}"))?;
-
-        let mut term = Terminal::new(cols as usize, lines as usize, config.terminal.scrollback);
-        term.screen_mut()
-            .set_default_colors(Theme::from_config(&config).default_colors());
-        term.screen_mut()
-            .set_default_cursor_style(cursor_style(&config));
-        term.screen_mut().set_cell_size(cell.width, cell.height);
+        let tab = open_tab(
+            &shared.loop_handle,
+            &config,
+            (id, TabId(0)),
+            TabSpawn {
+                command: spawn.command,
+                cwd: spawn.cwd,
+                env: spawn.env,
+                temp_file: spawn.temp_file,
+            },
+            (cols as usize, lines as usize),
+            cell,
+        )?;
         let font_points = config.font.size;
         Ok(TermWindow {
             id,
+            tab,
+            others: Vec::new(),
+            active: 0,
+            next_tab: 1,
+            background: false,
+            bar_dirty: false,
+            tab_bar: None,
+            tab_press: None,
+            pointer_over_bar: false,
+            tab_hover: None,
+            closing_tab: None,
             qh: qh.clone(),
             loop_handle: shared.loop_handle.clone(),
             config,
@@ -1083,18 +1209,10 @@ impl TermWindow {
             title,
             title_fixed,
             app_id,
-            term,
-            pty,
-            pty_source: Some(pty_source),
-            pty_reader,
-            pty_output: Vec::new(),
-            paused_output: None,
             fs_lookups: HashMap::new(),
             fs_wait: None,
             fs_jobs: 0,
             fs_busy: false,
-            decode_jobs: 0,
-            pty_writer: None,
             region_moves: Vec::new(),
             live_rows: selection::LiveRows::default(),
             mark_rows: MarkRows::default(),
@@ -1107,31 +1225,14 @@ impl TermWindow {
             dirty: true,
             frame_pending: false,
             frame_callback_uncommitted: false,
-            sync_hold: None,
             exit: false,
-            pty_closed: false,
             focused: false,
             ever_focused: false,
             suspended: false,
             pending_clipboard_write: None,
             pointer_pos: (0.0, 0.0),
-            scroll_accum: Accumulated::default(),
-            glide: None,
-            held_buttons: Vec::new(),
-            mouse_cell: None,
-            detail: DetailedMouse::default(),
-            selection: None,
-            selecting: false,
-            search: None,
-            search_view: None,
-            last_search: None,
-            vi: None,
-            hints: None,
-            hovered_link: None,
-            resolved_path: None,
             hover_busy: false,
             attention_requested: false,
-            hover_cell: None,
             last_link_click: None,
             pointer_inside: false,
             pointer_hidden: false,
@@ -1140,17 +1241,9 @@ impl TermWindow {
             blink_timer: false,
             notice: None,
             notice_timer: false,
-            runs_command,
             close_dialog: None,
             dialog_key: None,
             frame_cursor: None,
-            last_click: None,
-            ctrl_press: None,
-            shift_mark: None,
-            file_marks: FileMarks::default(),
-            mark_sweep: None,
-            _temp_file: spawn.temp_file,
-            shift_press: false,
             text_input: None,
             ime: ImeState::default(),
             ime_caused_change: false,
@@ -1163,9 +1256,9 @@ impl TermWindow {
     fn child_status(&mut self) -> Option<ExitStatus> {
         let deadline = Instant::now() + CHILD_EXIT_WAIT;
         loop {
-            match self.pty.try_wait() {
+            match self.tab.pty.try_wait() {
                 Ok(Some(status)) => return Some(status),
-                Ok(None) if self.pty_closed && Instant::now() < deadline => {
+                Ok(None) if self.tab.pty_closed && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(None) => return None,
@@ -1209,9 +1302,34 @@ impl TermWindow {
         let (w, h) = self.physical_size();
         let pad = self.padding();
         let cell = self.renderer.cell();
+        let h = h.saturating_sub(self.bar_height());
         let cols = (w.saturating_sub(2 * pad) / cell.width).max(1);
         let rows = (h.saturating_sub(2 * pad) / cell.height).max(1);
         (cols as usize, rows as usize)
+    }
+
+    /// How many tabs the window has.
+    fn tab_count(&self) -> usize {
+        self.others.len() + 1
+    }
+
+    /// The height of the tab bar in physical pixels, 0 when it is hidden.
+    fn bar_height(&self) -> u32 {
+        if tabs::shown(self.config.window.tab_bar, self.tab_count()) {
+            tabs::bar_height(self.renderer.cell().height, self.scale)
+        } else {
+            0
+        }
+    }
+
+    /// The top left corner of the grid, in physical pixels: inside the
+    /// padding, and below the tab bar when it is at the top.
+    fn grid_origin(&self) -> (u32, u32) {
+        let pad = self.padding();
+        match self.config.window.tab_bar_position {
+            TabBarPosition::Top => (pad, pad + self.bar_height()),
+            TabBarPosition::Bottom => (pad, pad),
+        }
     }
 
     /// Propagates a window, scale or font size change to the renderer,
@@ -1223,7 +1341,14 @@ impl TermWindow {
         self.renderer.resize(self.physical_size());
         let (cols, rows) = self.grid_size();
         let cell = self.renderer.cell();
-        let screen = self.term.screen_mut();
+        self.for_each_tab(|window| window.resize_tab((cols, rows), cell));
+        self.update_min_size();
+        self.request_redraw();
+    }
+
+    /// Fits the tab in `tab` to a grid of `(cols, rows)` cells of `cell`.
+    fn resize_tab(&mut self, (cols, rows): (usize, usize), cell: font::CellMetrics) {
+        let screen = self.tab.term.screen_mut();
         let same_grid = (screen.cols(), screen.rows()) == (cols, rows);
         screen.set_cell_size(cell.width, cell.height);
         screen.resize(cols, rows);
@@ -1232,45 +1357,45 @@ impl TermWindow {
         // matches from being cached until the next output. A hovered link
         // moved with the text, though: the next pointer motion or output
         // looks for it again.
-        if same_grid || self.hovered_link.is_none() {
+        if same_grid || self.tab.hovered_link.is_none() {
             screen.take_dirty();
         }
         // The pixel size of the grid, from which programs work out the
         // cell size for images.
         let size = window_size(cols, rows, cell);
-        if let Err(e) = self.pty.resize(size) {
+        if let Err(e) = self.tab.pty.resize(size) {
             log::warn!("cannot resize pty: {e}");
         }
         // Compositors also configure on focus and state changes; the text
         // only moves if the grid changes.
         if !same_grid {
-            self.selection = None;
-            self.hints = None;
+            self.tab.selection = None;
+            self.tab.hints = None;
             // The text under the pointer moved: the next motion looks
             // for a link again, even within the same cell.
-            self.hover_cell = None;
+            self.tab.hover_cell = None;
             // The reflowed text may match what didn't match before.
-            if let Some(search) = &mut self.search {
+            if let Some(search) = &mut self.tab.search {
                 search.failed = None;
             }
-            self.shift_mark = None;
-            self.file_marks.clear();
+            self.tab.shift_mark = None;
+            self.tab.file_marks.clear();
             self.cancel_fs_wait();
             // The anchor would keep its old coordinates.
-            if let Some(vi) = &mut self.vi {
+            if let Some(vi) = &mut self.tab.vi {
                 vi.end_visual();
             }
         }
         self.vi_refresh();
-        self.update_min_size();
-        self.request_redraw();
     }
 
     /// Recomputes the smallest window size, which follows the cell size
     /// and the padding.
     fn update_min_size(&mut self) {
         let cell = self.renderer.cell();
-        let min_size = min_window_size(cell.width, cell.height, self.padding(), self.scale);
+        let (width, height) = min_window_size(cell.width, cell.height, self.padding(), self.scale);
+        let bar = (f64::from(self.bar_height()) / self.scale).ceil() as u32;
+        let min_size = (width, height + bar);
         if min_size != self.min_size {
             self.min_size = min_size;
             self.push_min_size();
@@ -1488,21 +1613,24 @@ impl TermWindow {
     }
 
     fn read_pty(&mut self, shared: &mut Shared) {
-        if self.paused_output.is_some() {
+        if self.tab.paused_output.is_some() {
             return;
         }
-        let output = self.pty_reader.take(std::mem::take(&mut self.pty_output));
+        let output = self
+            .tab
+            .pty_reader
+            .take(std::mem::take(&mut self.tab.pty_output));
         let mut paused = false;
         if !output.bytes.is_empty() {
             let before = self.before_output();
             paused = self.feed(&output.bytes);
             self.after_output(shared, before);
         }
-        self.pty_output = output.bytes;
+        self.tab.pty_output = output.bytes;
         // After an image, the hang-up waits with the rest of the output.
         if output.closed && !paused {
-            self.exit = true;
-            self.pty_closed = true;
+            self.tab.exit = true;
+            self.tab.pty_closed = true;
         }
     }
 
@@ -1517,9 +1645,9 @@ impl TermWindow {
         // A program that turns the mode on starts from a clean state: the
         // pointer is outside for it and no gesture is under way.
         if !was_detailed && self.detailed_mouse() {
-            self.detail = DetailedMouse {
-                serial: self.detail.serial,
-                time: self.detail.time,
+            self.tab.detail = DetailedMouse {
+                serial: self.tab.detail.serial,
+                time: self.tab.detail.time,
                 ..DetailedMouse::default()
             };
         }
@@ -1528,13 +1656,13 @@ impl TermWindow {
 
     fn feed_output(&mut self, mut bytes: &[u8]) -> bool {
         loop {
-            let Fed::Paused { consumed, decode } = self.term.feed_until_decode(bytes) else {
+            let Fed::Paused { consumed, decode } = self.tab.term.feed_until_decode(bytes) else {
                 return false;
             };
             match self.decode_elsewhere(decode) {
                 Ok(job) => {
-                    self.paused_output = Some((job, bytes[consumed..].to_vec()));
-                    if let Some(token) = &self.pty_source
+                    self.tab.paused_output = Some((job, bytes[consumed..].to_vec()));
+                    if let Some(token) = &self.tab.pty_source
                         && let Err(e) = self.loop_handle.disable(token)
                     {
                         log::warn!("cannot pause reading the pty: {e}");
@@ -1543,7 +1671,7 @@ impl TermWindow {
                 }
                 // Decoded here, then: slower, but nothing is lost.
                 Err(decode) => {
-                    self.term.finish_decode(decode.run());
+                    self.tab.term.finish_decode(decode.run());
                     bytes = &bytes[consumed..];
                 }
             }
@@ -1554,9 +1682,9 @@ impl TermWindow {
     /// returns the job's number, or gives the image back if it can't.
     fn decode_elsewhere(&mut self, decode: Decode) -> Result<u64, Decode> {
         let (sender, receiver) = channel::channel();
-        let id = self.id;
-        self.decode_jobs += 1;
-        let job_number = self.decode_jobs;
+        let (id, tab) = (self.id, self.tab.id);
+        self.tab.decode_jobs += 1;
+        let job_number = self.tab.decode_jobs;
         // If the thread dies without a result (a panic in a decoder), the
         // transmission fails instead of leaving the window waiting forever.
         let mut failed = Some(decode.failed());
@@ -1577,9 +1705,9 @@ impl TermWindow {
                         None => return,
                     },
                 };
-                if let Some((shared, window)) = app.split(id) {
+                app.with_tab(id, tab, |window, shared| {
                     window.decoded(shared, job_number, decoded);
-                }
+                });
             });
         if let Err(e) = inserted {
             log::warn!("cannot watch an image being decoded: {e}");
@@ -1609,21 +1737,21 @@ impl TermWindow {
         // Not the job the window waits for: a stale event from an earlier
         // job, such as the channel closing after its result, or one that
         // was decoded here when the thread couldn't take it.
-        let rest = match self.paused_output.take() {
+        let rest = match self.tab.paused_output.take() {
             Some((waiting, rest)) if waiting == job => rest,
             other => {
-                self.paused_output = other;
+                self.tab.paused_output = other;
                 return;
             }
         };
         let before = self.before_output();
-        self.term.finish_decode(decoded);
+        self.tab.term.finish_decode(decoded);
         let paused = self.feed(&rest);
         self.after_output(shared, before);
         if paused {
             return;
         }
-        if let Some(token) = &self.pty_source
+        if let Some(token) = &self.tab.pty_source
             && let Err(e) = self.loop_handle.enable(token)
         {
             log::warn!("cannot resume reading the pty: {e}");
@@ -1634,13 +1762,13 @@ impl TermWindow {
 
     /// What output may move, from before it came.
     fn before_output(&mut self) -> BeforeOutput {
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         let mut marked = std::mem::take(&mut self.mark_rows);
-        self.file_marks.live_rows(screen, &mut marked);
+        self.tab.file_marks.live_rows(screen, &mut marked);
         BeforeOutput {
             scrolled: screen.grid().scrolled,
             alt: screen.is_alt_screen(),
-            selected: self.selection.map(|s| {
+            selected: self.tab.selection.map(|s| {
                 let mut rows = std::mem::take(&mut self.live_rows);
                 s.live_rows(screen, &mut rows);
                 rows
@@ -1659,7 +1787,7 @@ impl TermWindow {
             selected,
             marked,
         } = before;
-        let screen = self.term.screen_mut();
+        let screen = self.tab.term.screen_mut();
         let responses = screen.take_responses();
         let title = screen.take_title();
         let bell = screen.take_bell();
@@ -1671,10 +1799,17 @@ impl TermWindow {
         let dirty = screen.take_dirty();
         screen.take_region_moves(&mut self.region_moves);
         if !responses.is_empty() {
-            let written = self.pty.write_response(&responses);
+            let written = self.tab.pty.write_response(&responses);
             self.finish_send(written);
         }
+        if let Some(title) = &title
+            && *title != self.tab.title
+        {
+            self.tab.title.clone_from(title);
+            self.bar_dirty = true;
+        }
         if let Some(title) = title
+            && !self.background
             && !self.title_fixed
             && title != self.title
         {
@@ -1698,7 +1833,7 @@ impl TermWindow {
                 NotifyRequest::Alive(reply_id) => {
                     let ids = shared.alive_notifications(self.id).join(",");
                     let reply = format!("\x1b]99;i={reply_id}:p=alive;{ids}\x1b\\");
-                    let written = self.pty.write_response(reply.as_bytes());
+                    let written = self.tab.pty.write_response(reply.as_bytes());
                     self.finish_send(written);
                 }
             }
@@ -1720,15 +1855,19 @@ impl TermWindow {
                     .merge(write);
             }
         }
+        if dirty && self.background {
+            self.tab.activity = true;
+            self.bar_dirty = true;
+        }
         if dirty {
-            if self.hovered_link.is_some() {
+            if self.tab.hovered_link.is_some() {
                 self.update_hovered_link(shared);
             }
             // New text may match what didn't match before.
-            if let Some(search) = &mut self.search {
+            if let Some(search) = &mut self.tab.search {
                 search.failed = None;
             }
-            let screen = self.term.screen();
+            let screen = self.tab.term.screen();
             let delta = screen.grid().scrolled.wrapping_sub(scrolled_before) as isize;
             // Another buffer means other text; history and alternate
             // screens never share lines.
@@ -1740,20 +1879,21 @@ impl TermWindow {
                 &[]
             };
             let steps = FollowSteps::new(moves, scrolled_before, screen.grid().scrolled);
-            if let (Some(selection), Some(rows)) = (&mut self.selection, &selected) {
+            if let (Some(selection), Some(rows)) = (&mut self.tab.selection, &selected) {
                 let keep = same_buffer && selection.follow_output(screen, rows, steps.clone());
                 if !keep {
-                    self.selection = None;
-                    self.selecting = false;
+                    self.tab.selection = None;
+                    self.tab.selecting = false;
                 }
             }
             if same_buffer {
-                self.file_marks
+                self.tab
+                    .file_marks
                     .follow_output(screen, &marked, steps.clone());
             } else {
-                self.file_marks.clear();
+                self.tab.file_marks.clear();
             }
-            if let Some(vi) = &mut self.vi {
+            if let Some(vi) = &mut self.tab.vi {
                 if same_buffer {
                     vi.follow_output(steps.clone(), screen);
                 } else {
@@ -1762,22 +1902,22 @@ impl TermWindow {
                     vi.move_to(vi.cursor, screen);
                 }
             }
-            if let Some(search) = &mut self.search {
+            if let Some(search) = &mut self.tab.search {
                 search.follow_output(steps.clone(), screen);
             }
             // The selection shows the target hints picked, and goes with it.
-            if let Some(hints) = &mut self.hints {
+            if let Some(hints) = &mut self.tab.hints {
                 if !(same_buffer && hints.follow_output(screen, steps.clone())) {
-                    self.hints = None;
-                    self.selection = None;
+                    self.tab.hints = None;
+                    self.tab.selection = None;
                 } else if hints.chosen().is_none() {
-                    self.selection = None;
+                    self.tab.selection = None;
                 }
             }
-            if let Some(mark) = &mut self.shift_mark {
+            if let Some(mark) = &mut self.tab.shift_mark {
                 mark.line -= delta;
                 if !same_buffer || screen.row_at(mark.line).is_none() {
-                    self.shift_mark = None;
+                    self.tab.shift_mark = None;
                 }
             }
             // A sweep or drag waiting for lookups follows its text too.
@@ -1801,11 +1941,11 @@ impl TermWindow {
             }
             // The start of a Ctrl+right sweep follows its text, as the
             // selection showing the sweep does.
-            if let Some(sweep) = &mut self.mark_sweep {
+            if let Some(sweep) = &mut self.tab.mark_sweep {
                 sweep.line -= delta;
                 if !same_buffer || screen.row_at(sweep.line).is_none() {
-                    self.mark_sweep = None;
-                    self.selection = None;
+                    self.tab.mark_sweep = None;
+                    self.tab.selection = None;
                 }
             }
             self.request_redraw();
@@ -1819,7 +1959,7 @@ impl TermWindow {
 
     /// Sends input to the child, queueing what the pty cannot take yet.
     fn send(&mut self, bytes: &[u8]) {
-        let written = self.pty.write(bytes);
+        let written = self.tab.pty.write(bytes);
         self.finish_send(written);
     }
 
@@ -1828,42 +1968,48 @@ impl TermWindow {
     fn finish_send(&mut self, written: io::Result<()>) {
         if let Err(e) = written {
             log::warn!("cannot write to pty: {e}");
-            self.pty.discard_pending();
+            self.tab.pty.discard_pending();
             return;
         }
-        if !self.pty.has_pending() || self.pty_writer.is_some() {
+        if !self.tab.pty.has_pending() || self.tab.pty_writer.is_some() {
             return;
         }
-        let Ok(fd) = self.pty.fd().try_clone_to_owned() else {
+        let Ok(fd) = self.tab.pty.fd().try_clone_to_owned() else {
             return;
         };
         let source = Generic::new(File::from(fd), Interest::WRITE, Mode::Level);
-        let id = self.id;
+        let (id, tab) = (self.id, self.tab.id);
         let inserted = self.loop_handle.insert_source(source, move |_, _, app| {
             let Some(window) = app.window_mut(id) else {
                 return Ok(PostAction::Remove);
             };
-            if let Err(e) = window.pty.flush() {
+            let Some(tab) = window.tab_mut(tab) else {
+                return Ok(PostAction::Remove);
+            };
+            if let Err(e) = tab.pty.flush() {
                 // It won't get better, and a level-triggered source would
                 // call back at once, forever.
                 log::warn!("cannot write to pty: {e}");
-                window.pty.discard_pending();
+                tab.pty.discard_pending();
             }
-            if window.pty.has_pending() {
+            if tab.pty.has_pending() {
                 Ok(PostAction::Continue)
             } else {
-                window.pty_writer = None;
+                tab.pty_writer = None;
                 Ok(PostAction::Remove)
             }
         });
         match inserted {
-            Ok(token) => self.pty_writer = Some(token),
+            Ok(token) => self.tab.pty_writer = Some(token),
             // The input stays queued until the next `send` flushes it.
             Err(e) => log::warn!("cannot wait for the pty to take input: {e}"),
         }
     }
 
     fn request_redraw(&mut self) {
+        if self.background {
+            return;
+        }
         self.dirty = true;
         if self.configured && !self.frame_pending && !self.holding_for_sync() {
             self.draw();
@@ -1873,22 +2019,23 @@ impl TermWindow {
     /// Whether drawing waits for the program to finish a synchronized
     /// update. A timer redraws anyway after `SYNC_TIMEOUT`.
     fn holding_for_sync(&mut self) -> bool {
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         if !screen.modes.synchronized {
-            self.sync_hold = None;
+            self.tab.sync_hold = None;
             return false;
         }
         // By number: an update can end and another begin within one read.
         let update = screen.synchronized_updates();
-        match self.sync_hold {
+        match self.tab.sync_hold {
             Some((held, expired)) if held == update => return !expired,
-            _ => self.sync_hold = Some((update, false)),
+            _ => self.tab.sync_hold = Some((update, false)),
         }
         let timer = Timer::from_duration(SYNC_TIMEOUT);
-        let id = self.id;
+        let (id, tab) = (self.id, self.tab.id);
         let inserted = self.loop_handle.insert_source(timer, move |_, _, app| {
             if let Some(window) = app.window_mut(id)
-                && let Some((held, expired)) = &mut window.sync_hold
+                && window.tab.id == tab
+                && let Some((held, expired)) = &mut window.tab.sync_hold
                 && *held == update
             {
                 *expired = true;
@@ -1916,18 +2063,29 @@ impl TermWindow {
         }
         self.frame_pending = true;
 
-        let pad = self.padding();
-        let search_bar = self.search.as_ref().map(Search::bar);
+        let origin = self.grid_origin();
+        let labels = match self.tab_bar_labels() {
+            Some((layout, labels)) => {
+                self.tab_bar = Some(layout);
+                labels
+            }
+            None => {
+                self.tab_bar = None;
+                Vec::new()
+            }
+        };
+        self.bar_dirty = false;
+        let search_bar = self.tab.search.as_ref().map(Search::bar);
         // Looking for matches costs a pass over the rows in view, which
         // redraws for a blinking cursor or a new frame need not repeat.
-        let matches = match &self.search {
+        let matches = match &self.tab.search {
             Some(s) => {
-                let screen = self.term.screen();
+                let screen = self.tab.term.screen();
                 // A screen with changes still waiting has no stable count,
                 // so its matches are never reused (`None` equals nothing).
                 let changes = (!screen.is_dirty()).then(|| screen.change_count());
                 let fresh = changes.is_some()
-                    && self.search_view.as_ref().is_some_and(|(k, _)| {
+                    && self.tab.search_view.as_ref().is_some_and(|(k, _)| {
                         k.query == s.query
                             && k.found == s.found
                             && k.display_offset == screen.display_offset()
@@ -1943,33 +2101,33 @@ impl TermWindow {
                         size: (screen.cols(), screen.rows()),
                         changes,
                     };
-                    self.search_view = Some((key, matches));
+                    self.tab.search_view = Some((key, matches));
                 }
-                self.search_view.as_ref().map(|(_, m)| m)
+                self.tab.search_view.as_ref().map(|(_, m)| m)
             }
             None => {
-                self.search_view = None;
+                self.tab.search_view = None;
                 None
             }
         };
         let frame = Frame {
-            screen: self.term.screen(),
-            selection: self.selection.as_ref(),
+            screen: self.tab.term.screen(),
+            selection: self.tab.selection.as_ref(),
             preedit: self.ime.preedit.as_ref(),
             focused: self.focused,
-            origin: (pad, pad),
+            origin,
             scroll_px: self.scroll_px(),
-            link: self.hovered_link.as_ref().map(|l| (l.start, l.end)),
-            mark: self.shift_mark,
-            file_marks: Some(&self.file_marks),
+            link: self.tab.hovered_link.as_ref().map(|l| (l.start, l.end)),
+            mark: self.tab.shift_mark,
+            file_marks: Some(&self.tab.file_marks),
             matches,
-            vi_cursor: self.vi.as_ref().map(|vi| vi.cursor),
+            vi_cursor: self.tab.vi.as_ref().map(|vi| vi.cursor),
             label: self
                 .notice
                 .as_ref()
                 .map(|(text, _)| text.as_str())
                 .or_else(|| {
-                    self.vi.as_ref().map(|vi| match vi.visual() {
+                    self.tab.vi.as_ref().map(|vi| match vi.visual() {
                         None => "VI",
                         Some(vi::Visual::Char) => "VISUAL",
                         Some(vi::Visual::Line) => "V-LINE",
@@ -1977,10 +2135,15 @@ impl TermWindow {
                     })
                 }),
             search: search_bar.as_deref(),
-            hints: self.hints.as_ref(),
+            hints: self.tab.hints.as_ref(),
             dialog: self.close_dialog.as_deref(),
             cursor_blinked_off: self.cursor_blinked_off(),
             text_blinked_off: self.text_blinked_off(),
+            tab_bar: self.tab_bar.as_ref().map(|layout| renderer::TabBarView {
+                layout,
+                labels: &labels,
+                hover: self.tab_hover,
+            }),
         };
         // The frame's subsurfaces are synced: what it commits shows with
         // the window's next commit, which the renderer makes.
@@ -2037,7 +2200,7 @@ impl TermWindow {
     }
 
     fn key_modes(&self) -> KeyModes {
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         KeyModes {
             app_cursor: screen.modes.app_cursor,
             app_keypad: screen.modes.app_keypad,
@@ -2061,19 +2224,22 @@ impl TermWindow {
         } else if self.dialog_key == Some(event.raw_code) {
             return;
         }
-        if self.hints.is_some() {
+        if self.tab.hints.is_some() {
             return self.hints_key(shared, &event);
         }
-        if self.search.is_some() {
+        if self.tab.search.is_some() {
             return self.search_key(shared, &event);
         }
-        if self.shift_mark.is_some() && event.keysym == Keysym::Escape {
-            self.shift_mark = None;
+        if self.tab.shift_mark.is_some() && event.keysym == Keysym::Escape {
+            self.tab.shift_mark = None;
             return self.request_redraw();
         }
         // Vi mode takes Escape for itself.
-        if !self.file_marks.is_empty() && self.vi.is_none() && event.keysym == Keysym::Escape {
-            self.file_marks.clear();
+        if !self.tab.file_marks.is_empty()
+            && self.tab.vi.is_none()
+            && event.keysym == Keysym::Escape
+        {
+            self.tab.file_marks.clear();
             return self.request_redraw();
         }
         let base = shared.base_keysym(event.raw_code);
@@ -2091,7 +2257,7 @@ impl TermWindow {
             }
         }
         // In vi mode, keys move the vi cursor and never reach the program.
-        if self.vi.is_some() {
+        if self.tab.vi.is_some() {
             return self.vi_key(shared, &event, base);
         }
         let key = shared.key_for(&event, base, latin, action);
@@ -2110,24 +2276,32 @@ impl TermWindow {
     /// would be ended by that. Asking again while the dialog is up doesn't
     /// close it: the key that closes windows may repeat.
     fn request_close(&mut self) {
-        let foreground = self
-            .config
-            .window
-            .confirm_close
-            .then(|| self.pty.foreground())
-            .flatten();
-        match foreground {
-            Some(program) if ends_program(&program, self.runs_command) => {
-                let name = program.name.as_deref().unwrap_or("A program");
+        // The tab shown first, as the one most likely meant.
+        let mut running = self.running_program();
+        for id in self.others.iter().map(|t| t.id).collect::<Vec<_>>() {
+            if running.is_some() {
+                break;
+            }
+            running = self
+                .with_tab(id, |window| window.running_program())
+                .flatten();
+        }
+        match running {
+            Some(name) => {
+                self.closing_tab = None;
+                let tabs = match self.tab_count() {
+                    1 => String::new(),
+                    count => format!(" ({count} tabs)"),
+                };
                 self.close_dialog = Some(vec![
-                    "Close this window?".into(),
+                    format!("Close this window{tabs}?"),
                     format!("{name} is still running."),
                     String::new(),
                     "Enter: close  Escape: cancel".into(),
                 ]);
                 self.request_redraw();
             }
-            _ => self.exit = true,
+            None => self.exit = true,
         }
     }
 
@@ -2140,8 +2314,17 @@ impl TermWindow {
             .or_else(|| shared.base_keysym(event.raw_code));
         let ctrl_c = shared.modifiers.ctrl && latin == Some(Keysym::c);
         match event.keysym {
-            Keysym::Return | Keysym::KP_Enter => self.exit = true,
+            Keysym::Return | Keysym::KP_Enter => match self.closing_tab.take() {
+                Some(id) => {
+                    self.close_dialog = None;
+                    self.dialog_key = Some(event.raw_code);
+                    self.close_tab(id);
+                    self.request_redraw();
+                }
+                None => self.exit = true,
+            },
             keysym if keysym == Keysym::Escape || ctrl_c => {
+                self.closing_tab = None;
                 self.close_dialog = None;
                 self.dialog_key = Some(event.raw_code);
                 self.request_redraw();
@@ -2170,7 +2353,7 @@ impl TermWindow {
 
     /// Whether the cursor blinks now: only in a focused window.
     fn cursor_blinks(&self) -> bool {
-        self.focused && self.term.screen().cursor_style().blink
+        self.focused && self.tab.term.screen().cursor_style().blink
     }
 
     /// Whether text may blink now: only in a focused window, with
@@ -2286,7 +2469,7 @@ impl TermWindow {
 
     /// The pointer's shape over the text: a hand over a link.
     fn text_cursor(&self) -> CursorIcon {
-        if self.hovered_link.is_some() {
+        if self.tab.hovered_link.is_some() {
             CursorIcon::Pointer
         } else {
             CursorIcon::Text
@@ -2313,12 +2496,12 @@ impl TermWindow {
     /// the event loop first, so the labels come up once that is done.
     fn start_hints(&mut self, shared: &mut Shared, lookup: Lookup) {
         // The labels are drawn on whole rows.
-        self.term.screen_mut().scroll_display(0);
+        self.tab.term.screen_mut().scroll_display(0);
         let cwd = OnceCell::new();
         let wanted = RefCell::default();
         let check = |text: &str| self.resolve_path(text, &cwd, &wanted);
         let targets = hints::find(
-            self.term.screen(),
+            self.tab.term.screen(),
             &shared.links,
             &shared.hint_patterns,
             |text| {
@@ -2333,9 +2516,9 @@ impl TermWindow {
             return self.look_up(shared, wanted, FsWait::Hints);
         }
         self.fs_lookups.clear();
-        self.hints = Hints::new(targets, &self.config.hints.alphabet);
-        self.selection = None;
-        if self.hints.is_none() {
+        self.tab.hints = Hints::new(targets, &self.config.hints.alphabet);
+        self.tab.selection = None;
+        if self.tab.hints.is_none() {
             log::info!("nothing on the screen to hint");
             self.show_notice("Nothing to hint".into());
         }
@@ -2344,8 +2527,8 @@ impl TermWindow {
 
     /// Leaves hints, and the target they highlighted.
     fn end_hints(&mut self) {
-        self.hints = None;
-        self.selection = None;
+        self.tab.hints = None;
+        self.tab.selection = None;
         self.request_redraw();
     }
 
@@ -2376,7 +2559,7 @@ impl TermWindow {
                 self.hint_action(shared, HintAction::Default, Lookup::Gather)
             }
             Keysym::BackSpace => {
-                if let Some(hints) = &mut self.hints {
+                if let Some(hints) = &mut self.tab.hints {
                     hints.backspace();
                 }
                 self.show_hint_pick(shared);
@@ -2391,7 +2574,7 @@ impl TermWindow {
                 let Some(c) = letter else {
                     return;
                 };
-                if let Some(hints) = &mut self.hints {
+                if let Some(hints) = &mut self.tab.hints {
                     hints.type_char(c);
                 }
                 self.show_hint_pick(shared);
@@ -2405,12 +2588,13 @@ impl TermWindow {
     /// primary selection), or nothing when none is picked.
     fn show_hint_pick(&mut self, shared: &mut Shared) {
         let selection = self
+            .tab
             .hints
             .as_ref()
             .and_then(Hints::chosen)
             .map(|t| Selection::span(t.start, t.end, Unit::Fixed));
-        if selection != self.selection {
-            self.selection = selection;
+        if selection != self.tab.selection {
+            self.tab.selection = selection;
             if selection.is_some() {
                 self.set_primary(shared);
             }
@@ -2422,7 +2606,7 @@ impl TermWindow {
     /// target names opens with `url.launcher`; opening anything else says
     /// it can't instead.
     fn hint_action(&mut self, shared: &mut Shared, action: HintAction, lookup: Lookup) {
-        let Some(target) = self.hints.as_ref().and_then(Hints::chosen).cloned() else {
+        let Some(target) = self.tab.hints.as_ref().and_then(Hints::chosen).cloned() else {
             return;
         };
         // Checked now, not when the labels came up: the file may be gone.
@@ -2493,27 +2677,27 @@ impl TermWindow {
         };
         match key {
             Keysym::Escape => {
-                self.search = None;
-                self.selection = None;
+                self.tab.search = None;
+                self.tab.selection = None;
                 self.vi_refresh();
             }
             Keysym::Return | Keysym::KP_Enter => {
-                let Some(search) = self.search.take() else {
+                let Some(search) = self.tab.search.take() else {
                     return;
                 };
                 if !search.query.is_empty() {
-                    self.last_search = Some((search.query, search.direction));
+                    self.tab.last_search = Some((search.query, search.direction));
                 }
                 // In vi mode, the cursor goes to the match.
-                match (&mut self.vi, search.found) {
-                    (Some(vi), Some((start, _))) => vi.move_to(start, self.term.screen()),
+                match (&mut self.tab.vi, search.found) {
+                    (Some(vi), Some((start, _))) => vi.move_to(start, self.tab.term.screen()),
                     (Some(_), None) => {}
                     (None, _) => self.set_primary(shared),
                 }
                 self.vi_refresh();
             }
             Keysym::BackSpace => {
-                let Some(search) = &mut self.search else {
+                let Some(search) = &mut self.tab.search else {
                     return;
                 };
                 search.query.pop();
@@ -2536,7 +2720,7 @@ impl TermWindow {
 
     /// Adds typed (or input-method) text to the search query.
     fn search_type(&mut self, text: &str) {
-        let Some(search) = &mut self.search else {
+        let Some(search) = &mut self.tab.search else {
             return;
         };
         search
@@ -2549,15 +2733,15 @@ impl TermWindow {
     /// Opens the search bar, searching in `direction` from the vi cursor,
     /// or from the bottom.
     fn start_search(&mut self, direction: Direction) {
-        let screen = self.term.screen();
-        let origin = self.vi.as_ref().map_or(
+        let screen = self.tab.term.screen();
+        let origin = self.tab.vi.as_ref().map_or(
             Point {
                 line: screen.rows() as isize - 1,
                 col: usize::MAX,
             },
             |vi| vi.cursor,
         );
-        self.search = Some(Search {
+        self.tab.search = Some(Search {
             query: String::new(),
             found: None,
             failed: None,
@@ -2571,10 +2755,10 @@ impl TermWindow {
     /// drags it.
     fn extend_selection_to(&mut self, position: (f64, f64)) {
         let point = self.point_at(position);
-        if let Some(selection) = &mut self.selection {
+        if let Some(selection) = &mut self.tab.selection {
             let before = *selection;
             selection.extend(
-                self.term.screen(),
+                self.tab.term.screen(),
                 point,
                 &self.config.terminal.word_delimiters,
             );
@@ -2587,15 +2771,15 @@ impl TermWindow {
     /// Steps the search (see [`Search::step`]), selecting the match and
     /// scrolling it into view.
     fn search_step(&mut self, direction: Direction, inclusive: bool) {
-        let Some(search) = &mut self.search else {
+        let Some(search) = &mut self.tab.search else {
             return;
         };
-        match search.step(self.term.screen(), direction, inclusive) {
+        match search.step(self.tab.term.screen(), direction, inclusive) {
             Some(Some(found)) => {
-                self.selection = Some(Selection::span(found.0, found.1, Unit::Word));
-                self.term.screen_mut().show_line(found.0.line);
+                self.tab.selection = Some(Selection::span(found.0, found.1, Unit::Word));
+                self.tab.term.screen_mut().show_line(found.0.line);
             }
-            Some(None) => self.selection = None,
+            Some(None) => self.tab.selection = None,
             None => {}
         }
     }
@@ -2629,15 +2813,15 @@ impl TermWindow {
                 }
             }
         };
-        let Some(vi) = &mut self.vi else {
+        let Some(vi) = &mut self.tab.vi else {
             return;
         };
-        match vi.key(self.term.screen(), key) {
+        match vi.key(self.tab.term.screen(), key) {
             vi::Outcome::Done => {}
             vi::Outcome::Ignored => return,
             vi::Outcome::Exit => {
-                self.vi = None;
-                self.selection = None;
+                self.tab.vi = None;
+                self.tab.selection = None;
                 return self.request_redraw();
             }
             vi::Outcome::Yank(text) => self.copy_text(shared, text),
@@ -2650,7 +2834,7 @@ impl TermWindow {
     /// `n` and `N`: moves the vi cursor to the next match of the last
     /// search, in its direction or reversed.
     fn search_next(&mut self, reverse: bool) {
-        let (Some((query, direction)), Some(vi)) = (&self.last_search, &mut self.vi) else {
+        let (Some((query, direction)), Some(vi)) = (&self.tab.last_search, &mut self.tab.vi) else {
             return;
         };
         let direction = if reverse {
@@ -2658,7 +2842,7 @@ impl TermWindow {
         } else {
             *direction
         };
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         if let Some((start, _)) = search::find_wrapping(
             screen, query, vi.cursor, direction, /* inclusive= */ false,
         ) {
@@ -2669,21 +2853,21 @@ impl TermWindow {
     /// After the vi cursor or the screen changed: selects what visual mode
     /// covers and keeps the cursor in view.
     fn vi_refresh(&mut self) {
-        let Some(vi) = &mut self.vi else {
+        let Some(vi) = &mut self.tab.vi else {
             return;
         };
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         vi.move_to(vi.cursor, screen);
-        self.selection = vi.selection(screen);
+        self.tab.selection = vi.selection(screen);
         let line = vi.cursor.line;
-        self.term.screen_mut().show_line(line);
+        self.tab.term.screen_mut().show_line(line);
         self.request_redraw();
     }
 
     fn scroll_to_bottom(&mut self) {
-        self.glide = None;
-        if self.term.screen().is_scrolled() {
-            self.term.screen_mut().reset_display();
+        self.tab.glide = None;
+        if self.tab.term.screen().is_scrolled() {
+            self.tab.term.screen_mut().reset_display();
             self.request_redraw();
         }
     }
@@ -2691,27 +2875,35 @@ impl TermWindow {
     /// Runs a bound action. Returns false when the action declined the key,
     /// which then goes to the program as usual.
     fn run_action(&mut self, shared: &mut Shared, action: Action) -> bool {
-        let page = self.term.screen().rows() as isize;
+        let page = self.tab.term.screen().rows() as isize;
         match action {
             Action::Copy => self.copy(shared),
             Action::CopyOrInterrupt => {
-                if !self.selection.is_some_and(|s| !s.is_empty()) {
+                if !self.tab.selection.is_some_and(|s| !s.is_empty()) {
                     return false;
                 }
                 self.copy(shared);
                 // Cleared, so pressing the key again interrupts.
-                self.selection = None;
+                self.tab.selection = None;
                 self.request_redraw();
             }
             Action::Paste => self.paste(shared),
-            Action::ScrollLineUp => self.term.screen_mut().scroll_display(1),
-            Action::ScrollLineDown => self.term.screen_mut().scroll_display(-1),
-            Action::ScrollPageUp => self.term.screen_mut().scroll_display(page),
-            Action::ScrollPageDown => self.term.screen_mut().scroll_display(-page),
-            Action::ScrollToTop => self.term.screen_mut().scroll_display(isize::MAX),
-            Action::ScrollToBottom => self.term.screen_mut().reset_display(),
-            Action::ScrollToPrevPrompt => self.term.screen_mut().scroll_to_prompt(Direction::Older),
-            Action::ScrollToNextPrompt => self.term.screen_mut().scroll_to_prompt(Direction::Newer),
+            Action::ScrollLineUp => self.tab.term.screen_mut().scroll_display(1),
+            Action::ScrollLineDown => self.tab.term.screen_mut().scroll_display(-1),
+            Action::ScrollPageUp => self.tab.term.screen_mut().scroll_display(page),
+            Action::ScrollPageDown => self.tab.term.screen_mut().scroll_display(-page),
+            Action::ScrollToTop => self.tab.term.screen_mut().scroll_display(isize::MAX),
+            Action::ScrollToBottom => self.tab.term.screen_mut().reset_display(),
+            Action::ScrollToPrevPrompt => self
+                .tab
+                .term
+                .screen_mut()
+                .scroll_to_prompt(Direction::Older),
+            Action::ScrollToNextPrompt => self
+                .tab
+                .term
+                .screen_mut()
+                .scroll_to_prompt(Direction::Newer),
             Action::FontLarger => {
                 self.set_font_points(self.font_points + self.config.font.size_step)
             }
@@ -2721,16 +2913,16 @@ impl TermWindow {
             Action::FontReset => self.set_font_points(self.config.font.size),
             Action::Search => self.start_search(Direction::Older),
             Action::ViMode => {
-                if self.vi.take().is_some() {
-                    self.selection = None;
+                if self.tab.vi.take().is_some() {
+                    self.tab.selection = None;
                     self.request_redraw();
                 } else {
-                    let (row, col) = self.term.screen().cursor();
-                    self.vi = Some(ViMode::new(Point {
+                    let (row, col) = self.tab.term.screen().cursor();
+                    self.tab.vi = Some(ViMode::new(Point {
                         line: row as isize,
                         col,
                     }));
-                    self.selection = None;
+                    self.tab.selection = None;
                     self.vi_refresh();
                 }
             }
@@ -2747,8 +2939,15 @@ impl TermWindow {
                 }
             }
             Action::Hints => self.start_hints(shared, Lookup::Gather),
+            Action::NewTab => self.new_tab(),
+            Action::CloseTab => self.request_close_tab(self.tab.id),
+            Action::NextTab => self.show_tab(tabs::step(self.active, 1, self.tab_count())),
+            Action::PreviousTab => self.show_tab(tabs::step(self.active, -1, self.tab_count())),
+            Action::MoveTabLeft => self.move_tab(tabs::step(self.active, -1, self.tab_count())),
+            Action::MoveTabRight => self.move_tab(tabs::step(self.active, 1, self.tab_count())),
+            Action::GoToTab(n) => self.show_tab(usize::from(n).min(self.tab_count() - 1)),
         }
-        if self.term.screen_mut().take_dirty() {
+        if self.tab.term.screen_mut().take_dirty() {
             self.request_redraw();
         }
         true
@@ -2758,7 +2957,7 @@ impl TermWindow {
     /// [`Screen::scroll_px`].
     fn scroll_px(&self) -> u32 {
         let most = self.renderer.cell().height.saturating_sub(1);
-        self.term.screen().scroll_px().min(most)
+        self.tab.term.screen().scroll_px().min(most)
     }
 
     /// The visible cell under a surface-local position, as (column, row):
@@ -2766,19 +2965,22 @@ impl TermWindow {
     /// offset.
     fn cell_at(&self, (x, y): (f64, f64)) -> (usize, usize) {
         let scale = self.scale;
-        let pad = f64::from(self.padding());
+        let (left, top) = self.grid_origin();
+        let (left, top) = (f64::from(left), f64::from(top));
         let cell = self.renderer.cell();
-        let screen = self.term.screen();
-        let col = ((x * scale - pad) / f64::from(cell.width)).floor().max(0.0) as usize;
+        let screen = self.tab.term.screen();
+        let col = ((x * scale - left) / f64::from(cell.width))
+            .floor()
+            .max(0.0) as usize;
         let shift = f64::from(self.scroll_px());
-        let row = ((y * scale - pad - shift) / f64::from(cell.height))
+        let row = ((y * scale - top - shift) / f64::from(cell.height))
             .floor()
             .max(0.0) as usize;
         let at = (col.min(screen.cols() - 1), row.min(screen.rows() - 1));
         if screen.scroll_regions().is_empty() {
             return at;
         }
-        let pixel = (x * scale - pad, y * scale - pad - shift);
+        let pixel = (x * scale - left, y * scale - top - shift);
         let size = (f64::from(cell.width), f64::from(cell.height));
         let offset = screen.display_offset();
         let (col, row) =
@@ -2790,10 +2992,10 @@ impl TermWindow {
     /// A surface-local position in buffer pixels from the first cell,
     /// negative above or left of it, and counting the pixel scroll.
     fn text_offset(&self, (x, y): (f64, f64)) -> (f64, f64) {
-        let pad = f64::from(self.padding());
+        let (left, top) = self.grid_origin();
         (
-            x * self.scale - pad,
-            y * self.scale - pad - f64::from(self.scroll_px()),
+            x * self.scale - f64::from(left),
+            y * self.scale - f64::from(top) - f64::from(self.scroll_px()),
         )
     }
 
@@ -2802,7 +3004,7 @@ impl TermWindow {
     fn pixel_at(&self, pos: (f64, f64)) -> (usize, usize) {
         let (x, y) = self.text_offset(pos);
         let cell = self.renderer.cell();
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         let width = (screen.cols() * cell.width as usize).max(1);
         let height = (screen.rows() * cell.height as usize).max(1);
         let px = x.floor().max(0.0) as usize;
@@ -2814,6 +3016,7 @@ impl TermWindow {
     /// character counts as the first.
     fn cell_start(&self, p: Point) -> Point {
         let spacer = self
+            .tab
             .term
             .screen()
             .row_at(p.line)
@@ -2832,12 +3035,12 @@ impl TermWindow {
     /// The grid cell under a surface-local position, in selection coordinates.
     fn point_at(&self, pos: (f64, f64)) -> Point {
         let (col, row) = self.cell_at(pos);
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         let top = -(screen.display_offset() as isize);
         // The strip of the partly shown line above the view, in a pixel
         // scroll, belongs to that line (if there is one), not to row 0.
         let above = self.text_offset(pos).1 < 0.0
-            && pos.1 * self.scale >= f64::from(self.padding())
+            && pos.1 * self.scale >= f64::from(self.grid_origin().1)
             && screen.row_at(top - 1).is_some();
         Point {
             line: if above { top - 1 } else { top + row as isize },
@@ -2857,17 +3060,17 @@ impl TermWindow {
             || modifiers.alt
             || modifiers.shift
             || modifiers.logo
-            || self.term.screen().modes.mouse != MouseMode::Off
-            || self.search.is_some()
-            || self.vi.is_some()
-            || self.hints.is_some()
+            || self.tab.term.screen().modes.mouse != MouseMode::Off
+            || self.tab.search.is_some()
+            || self.tab.vi.is_some()
+            || self.tab.hints.is_some()
         {
             return;
         }
         let Ok(row) = usize::try_from(point.line) else {
             return;
         };
-        if let Some(click) = self.term.screen().prompt_click(row, point.col) {
+        if let Some(click) = self.tab.term.screen().prompt_click(row, point.col) {
             self.send(&click);
         }
     }
@@ -2875,14 +3078,14 @@ impl TermWindow {
     /// A selection of the whole command output under `point`, for a
     /// Ctrl+double click.
     fn output_selection(&self, point: Point) -> Option<Selection> {
-        let lines = self.term.screen().command_output(point.line)?;
+        let lines = self.tab.term.screen().command_output(point.line)?;
         self.lines_selection(lines)
     }
 
     /// The text of the last command's output that finished, if the shell
     /// marked it and it printed something; otherwise a notice says so.
     fn last_output_text(&mut self) -> Option<String> {
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         let text = screen
             .last_command_output()
             .and_then(|lines| self.lines_selection(lines))
@@ -2899,8 +3102,8 @@ impl TermWindow {
     fn output_clicked(&mut self, shared: &mut Shared, output: Selection) {
         match self.config.terminal.output_click {
             OutputClick::Select => {}
-            OutputClick::Copy => self.copy_text(shared, output.text(self.term.screen())),
-            OutputClick::Open => self.open_in_editor(shared, output.text(self.term.screen())),
+            OutputClick::Copy => self.copy_text(shared, output.text(self.tab.term.screen())),
+            OutputClick::Open => self.open_in_editor(shared, output.text(self.tab.term.screen())),
         }
     }
 
@@ -2919,7 +3122,7 @@ impl TermWindow {
         log::info!("opening {} in {:?}", file.path().display(), command[0]);
         shared.requests.push(Request::NewWindow(Spawn {
             command: Some(command),
-            cwd: self.pty.foreground_cwd(),
+            cwd: self.tab.pty.foreground_cwd(),
             temp_file: Some(file),
             ..Spawn::default()
         }));
@@ -2938,14 +3141,14 @@ impl TermWindow {
         );
         shared.requests.push(Request::NewWindow(Spawn {
             command: Some(command),
-            cwd: self.pty.foreground_cwd(),
+            cwd: self.tab.pty.foreground_cwd(),
             ..Spawn::default()
         }));
     }
 
     /// A selection of whole lines, from `first` to `last` inclusive.
     fn lines_selection(&self, (first, last): (isize, isize)) -> Option<Selection> {
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         let end = screen.row_at(last)?.width().saturating_sub(1);
         Some(Selection::span(
             Point {
@@ -2976,11 +3179,12 @@ impl TermWindow {
             let resolve = |text: &str| {
                 let path = expand_home(text)?;
                 let dir = if path.is_relative() {
-                    cwd.get_or_init(|| self.pty.foreground_cwd()).clone()
+                    cwd.get_or_init(|| self.tab.pty.foreground_cwd()).clone()
                 } else {
                     None
                 };
                 let cached = self
+                    .tab
                     .resolved_path
                     .as_ref()
                     .filter(|cached| cached.text == text && cached.dir == dir);
@@ -2990,18 +3194,19 @@ impl TermWindow {
                 }
                 cached.and_then(|cached| cached.file.clone())
             };
-            let link =
-                shared
-                    .links
-                    .link_at(self.term.screen(), self.point_at(self.pointer_pos), resolve);
+            let link = shared.links.link_at(
+                self.tab.term.screen(),
+                self.point_at(self.pointer_pos),
+                resolve,
+            );
             wanted = wanted_cell.into_inner();
             link
         } else {
-            self.resolved_path = None;
+            self.tab.resolved_path = None;
             None
         };
-        if link != self.hovered_link {
-            self.hovered_link = link;
+        if link != self.tab.hovered_link {
+            self.tab.hovered_link = link;
             // A hidden pointer gets the new shape when it shows again.
             if !self.pointer_hidden
                 && let Some(pointer) = &shared.pointer
@@ -3039,7 +3244,7 @@ impl TermWindow {
         self.look_up_elsewhere(shared, paths, move |window, shared, lookups| {
             let file = lookups.get(&full) == Some(&Some(FileKind::File));
             window.hover_busy = false;
-            window.resolved_path = Some(ResolvedPath {
+            window.tab.resolved_path = Some(ResolvedPath {
                 text,
                 dir,
                 file: file.then(|| full.to_string_lossy().into_owned()),
@@ -3058,7 +3263,7 @@ impl TermWindow {
         wanted: &RefCell<HashSet<PathBuf>>,
     ) -> Option<links::Found<(PathBuf, FileKind)>> {
         let cwd = OnceCell::new();
-        links::path_at(self.term.screen(), point, |text| {
+        links::path_at(self.tab.term.screen(), point, |text| {
             self.resolve_path(text, &cwd, wanted)
         })
     }
@@ -3069,7 +3274,7 @@ impl TermWindow {
     fn full_path(&self, text: &str, cwd: &OnceCell<Option<PathBuf>>) -> Option<PathBuf> {
         let path = expand_home(text)?;
         let path = if path.is_relative() {
-            cwd.get_or_init(|| self.pty.foreground_cwd())
+            cwd.get_or_init(|| self.tab.pty.foreground_cwd())
                 .as_ref()?
                 .join(path)
         } else {
@@ -3215,12 +3420,16 @@ impl TermWindow {
         };
         match wait {
             // Not over another mode the user went to meanwhile.
-            FsWait::Hints if self.search.is_some() || self.vi.is_some() || self.hints.is_some() => {
+            FsWait::Hints
+                if self.tab.search.is_some()
+                    || self.tab.vi.is_some()
+                    || self.tab.hints.is_some() =>
+            {
                 self.fs_lookups.clear();
             }
             FsWait::Hints => self.start_hints(shared, lookup),
             FsWait::HintAction { action, text } => {
-                let chosen = self.hints.as_ref().and_then(Hints::chosen);
+                let chosen = self.tab.hints.as_ref().and_then(Hints::chosen);
                 if chosen.is_some_and(|target| target.text == text) {
                     self.hint_action(shared, action, lookup);
                 } else {
@@ -3240,7 +3449,7 @@ impl TermWindow {
     fn mark_files(&mut self, shared: &mut Shared, start: Point, end: Point, lookup: Lookup) {
         if start == end {
             // A mark is unmarked even when its file is gone.
-            if self.file_marks.remove_at(start) {
+            if self.tab.file_marks.remove_at(start) {
                 self.fs_lookups.clear();
                 return;
             }
@@ -3252,7 +3461,7 @@ impl TermWindow {
             }
             self.fs_lookups.clear();
             if let Some(found) = found {
-                self.file_marks.toggle(FileMark {
+                self.tab.file_marks.toggle(FileMark {
                     start: found.start,
                     end: found.end,
                     path: found.value.0,
@@ -3264,10 +3473,10 @@ impl TermWindow {
         let cwd = OnceCell::new();
         let wanted = RefCell::default();
         let found = links::paths_in(
-            self.term.screen(),
+            self.tab.term.screen(),
             start.min(end),
             start.max(end),
-            MAX_FILE_MARKS.saturating_sub(self.file_marks.len()),
+            MAX_FILE_MARKS.saturating_sub(self.tab.file_marks.len()),
             |text| {
                 let (path, kind) = self.resolve_path(text, &cwd, &wanted)?;
                 Some((path, kind == FileKind::Dir))
@@ -3279,7 +3488,7 @@ impl TermWindow {
         }
         self.fs_lookups.clear();
         for found in found {
-            self.file_marks.add(FileMark {
+            self.tab.file_marks.add(FileMark {
                 start: found.start,
                 end: found.end,
                 path: found.value.0,
@@ -3310,10 +3519,10 @@ impl TermWindow {
             return;
         }
         // The press started no selection that the drag should leave behind.
-        self.selection = None;
-        self.selecting = false;
-        self.shift_press = false;
-        self.last_click = None;
+        self.tab.selection = None;
+        self.tab.selecting = false;
+        self.tab.shift_press = false;
+        self.tab.last_click = None;
         self.request_redraw();
         // Compositors (wlroots ones, at least) keep the cursor the window
         // set last for the whole drag, as no window has the pointer then.
@@ -3348,8 +3557,9 @@ impl TermWindow {
     /// once the files have been looked up.
     fn drag_from(&mut self, shared: &mut Shared, point: Point, serial: u32, lookup: Lookup) {
         let wanted = RefCell::default();
-        let (found, marks) = if self.file_marks.at(point).is_some() {
+        let (found, marks) = if self.tab.file_marks.at(point).is_some() {
             let marks: Vec<(&Path, Option<FileKind>)> = self
+                .tab
                 .file_marks
                 .paths()
                 .map(|path| (path, self.looked_up(path, &wanted)))
@@ -3455,7 +3665,7 @@ impl TermWindow {
         // Releases of keys pressed here go elsewhere now.
         shared.sent_keys.clear();
         self.focused = false;
-        if self.term.screen().modes.focus_events {
+        if self.tab.term.screen().modes.focus_events {
             self.send(b"\x1b[O");
         }
         self.request_redraw();
@@ -3464,7 +3674,7 @@ impl TermWindow {
     /// Opens another window in the current directory of the program in
     /// the foreground.
     fn new_window(&self, shared: &mut Shared) {
-        let cwd = self.pty.foreground_cwd();
+        let cwd = self.tab.pty.foreground_cwd();
         if let Some(dir) = &cwd {
             log::info!("opening a new window in {}", dir.display());
         }
@@ -3526,13 +3736,13 @@ impl TermWindow {
     /// Whether pointer events go to the program: it asked for them, and
     /// Shift isn't held (Shift keeps selecting and scrolling in jotty).
     fn reporting_mouse(&self, shared: &Shared) -> bool {
-        self.term.screen().modes.mouse != MouseMode::Off && !shared.modifiers.shift
+        self.tab.term.screen().modes.mouse != MouseMode::Off && !shared.modifiers.shift
     }
 
     /// Whether pointer events use the detailed encoding: `?5523` is set
     /// and the mode is one it applies to.
     fn detailed_mouse(&self) -> bool {
-        let modes = self.term.screen().modes;
+        let modes = self.tab.term.screen().modes;
         modes.detailed_mouse
             && matches!(
                 modes.mouse,
@@ -3550,8 +3760,8 @@ impl TermWindow {
     /// Sends a detailed event, after entering if the program wasn't told
     /// yet. `pos` is where the pointer is, or `None` for where it was.
     fn send_detailed(&mut self, shared: &Shared, kind: DetailedKind, pos: Option<(f64, f64)>) {
-        if !self.detail.inside && kind != DetailedKind::Leave {
-            self.detail.inside = true;
+        if !self.tab.detail.inside && kind != DetailedKind::Leave {
+            self.tab.detail.inside = true;
             // The pointer entered before the press.
             let pressed = match kind {
                 DetailedKind::Press { button, .. } => button,
@@ -3571,11 +3781,12 @@ impl TermWindow {
         without: u8,
     ) {
         if let Some(pos) = pos {
-            self.detail.at = (self.cell_at(pos), self.pointer_pixel(pos));
+            self.tab.detail.at = (self.cell_at(pos), self.pointer_pixel(pos));
         }
-        let ((col, row), (x, y)) = self.detail.at;
-        self.detail.serial = self.detail.serial % 2_147_483_647 + 1;
+        let ((col, row), (x, y)) = self.tab.detail.at;
+        self.tab.detail.serial = self.tab.detail.serial % 2_147_483_647 + 1;
         let buttons = self
+            .tab
             .held_buttons
             .iter()
             .filter(|button| button.number() != without)
@@ -3583,14 +3794,14 @@ impl TermWindow {
             .fold(0, |bits, index| bits | 1 << index);
         let event = DetailedMouseEvent {
             kind,
-            serial: self.detail.serial,
+            serial: self.tab.detail.serial,
             col,
             row,
             x,
             y,
             buttons,
             mods: shared.modifiers,
-            time_ms: self.detail.time,
+            time_ms: self.tab.detail.time,
         };
         self.send(&input::encode_detailed(&event));
     }
@@ -3602,10 +3813,10 @@ impl TermWindow {
         let kind = match action {
             MouseAction::Press(button) => {
                 let radius = i64::from(self.renderer.cell().height / 2);
-                let time = self.detail.time;
+                let time = self.tab.detail.time;
                 // A press within the double click interval and a short
                 // distance of the last one goes on counting.
-                let count = match self.detail.last_press {
+                let count = match self.tab.detail.last_press {
                     Some((last, same, at, n))
                         if same == button
                             && time.wrapping_sub(last) <= DOUBLE_CLICK_MS
@@ -3616,8 +3827,8 @@ impl TermWindow {
                     }
                     _ => 1,
                 };
-                self.detail.last_press = Some((time, button, pixel, count));
-                self.detail.set_count(button, count);
+                self.tab.detail.last_press = Some((time, button, pixel, count));
+                self.tab.detail.set_count(button, count);
                 DetailedKind::Press {
                     button: button.number(),
                     count,
@@ -3625,15 +3836,15 @@ impl TermWindow {
             }
             MouseAction::Release(button) => DetailedKind::Release {
                 button: button.number(),
-                count: self.detail.count(button),
+                count: self.tab.detail.count(button),
             },
             MouseAction::Motion(held) => {
-                let wanted = match self.term.screen().modes.mouse {
+                let wanted = match self.tab.term.screen().modes.mouse {
                     MouseMode::AnyMotion => true,
                     MouseMode::ButtonMotion => held.is_some(),
                     _ => false,
                 };
-                if !wanted || (self.detail.inside && self.detail.at.1 == pixel) {
+                if !wanted || (self.tab.detail.inside && self.tab.detail.at.1 == pixel) {
                     return;
                 }
                 DetailedKind::Motion
@@ -3664,10 +3875,10 @@ impl TermWindow {
         };
         let (mut dx, mut dy) = (clicks(horizontal), clicks(vertical));
         let (unit, phase) = if dx != 0 || dy != 0 {
-            self.detail.scrolling &= !stop;
+            self.tab.detail.scrolling &= !stop;
             (1, 0)
         } else {
-            let pixels = &mut self.detail.pixels;
+            let pixels = &mut self.tab.detail.pixels;
             pixels.0 += horizontal.absolute * self.scale;
             pixels.1 += vertical.absolute * self.scale;
             (dx, dy) = (pixels.0.trunc() as i64, pixels.1.trunc() as i64);
@@ -3676,12 +3887,12 @@ impl TermWindow {
             } else {
                 (pixels.0 - dx as f64, pixels.1 - dy as f64)
             };
-            let phase = match (stop, self.detail.scrolling) {
+            let phase = match (stop, self.tab.detail.scrolling) {
                 (true, _) => 3,
                 (false, true) => 2,
                 (false, false) => 1,
             };
-            self.detail.scrolling = !stop;
+            self.tab.detail.scrolling = !stop;
             // Less than a pixel is reported with a later event.
             if dx == 0 && dy == 0 && phase == 2 {
                 return;
@@ -3691,9 +3902,9 @@ impl TermWindow {
         let inverted = [vertical, horizontal]
             .iter()
             .any(|axis| axis.relative_direction == Some(AxisRelativeDirection::Inverted));
-        let source = self.detail.source.unwrap_or(u8::from(unit == 1));
+        let source = self.tab.detail.source.unwrap_or(u8::from(unit == 1));
         if stop {
-            self.detail.source = None;
+            self.tab.detail.source = None;
         }
         let kind = DetailedKind::Scroll {
             dx,
@@ -3712,16 +3923,16 @@ impl TermWindow {
             self.report_detailed(shared, action, pos);
             return;
         }
-        let modes = self.term.screen().modes;
+        let modes = self.tab.term.screen().modes;
         let (col, row) = if modes.mouse_encoding == MouseEncoding::SgrPixels {
             self.pixel_at(pos)
         } else {
             self.cell_at(pos)
         };
-        if matches!(action, MouseAction::Motion(_)) && self.mouse_cell == Some((col, row)) {
+        if matches!(action, MouseAction::Motion(_)) && self.tab.mouse_cell == Some((col, row)) {
             return;
         }
-        self.mouse_cell = Some((col, row));
+        self.tab.mouse_cell = Some((col, row));
         let event = MouseEvent {
             action,
             col,
@@ -3738,8 +3949,8 @@ impl TermWindow {
     fn scroll_steps(&mut self, axis: &AxisScroll, direction: Axis, per_notch: f64) -> isize {
         let cell_height = f64::from(self.renderer.cell().height) / self.scale;
         let accum = match direction {
-            Axis::Vertical => &mut self.scroll_accum.vertical,
-            Axis::Horizontal => &mut self.scroll_accum.horizontal,
+            Axis::Vertical => &mut self.tab.scroll_accum.vertical,
+            Axis::Horizontal => &mut self.tab.scroll_accum.horizontal,
         };
         // The finger left the touchpad; a part of a step doesn't carry over.
         if axis.stop {
@@ -3843,7 +4054,7 @@ impl TermWindow {
             let steps = self.scroll_steps(axis, direction, 1.0);
             let button = if steps < 0 { back } else { forward };
             for _ in 0..steps.unsigned_abs() {
-                self.mouse_cell = None;
+                self.tab.mouse_cell = None;
                 self.report_mouse(shared, MouseAction::Press(button), pos);
             }
         }
@@ -3852,7 +4063,7 @@ impl TermWindow {
     fn scroll(&mut self, axis: &AxisScroll) {
         let touchpad = axis.value120 == 0 && axis.discrete == 0;
         // Hint labels sit on whole rows, so they keep scrolling by rows.
-        if touchpad && !self.term.screen().is_alt_screen() && self.hints.is_none() {
+        if touchpad && !self.tab.term.screen().is_alt_screen() && self.tab.hints.is_none() {
             self.scroll_pixels(axis);
             return;
         }
@@ -3860,7 +4071,7 @@ impl TermWindow {
         if lines == 0 {
             return;
         }
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         if screen.is_alt_screen() {
             // Full-screen programs have no scrollback; send arrow keys instead.
             let key: &[u8] = match (lines < 0, screen.modes.app_cursor) {
@@ -3870,9 +4081,9 @@ impl TermWindow {
                 (false, false) => b"\x1b[B",
             };
             self.send(&key.repeat(lines.unsigned_abs()));
-        } else if touchpad || !self.config.terminal.smooth_scroll || self.hints.is_some() {
-            self.term.screen_mut().scroll_display(-lines);
-            if self.term.screen_mut().take_dirty() {
+        } else if touchpad || !self.config.terminal.smooth_scroll || self.tab.hints.is_some() {
+            self.tab.term.screen_mut().scroll_display(-lines);
+            if self.tab.term.screen_mut().take_dirty() {
                 self.request_redraw();
             }
         } else {
@@ -3885,7 +4096,7 @@ impl TermWindow {
             if (pixels < 0 && view.0 <= 0) || (pixels > 0 && at_top) {
                 return;
             }
-            match &mut self.glide {
+            match &mut self.tab.glide {
                 Some(glide) if glide.follows(view, 0) => glide.extend(pixels, now),
                 glide => *glide = Some(Glide::new(pixels, view, now)),
             }
@@ -3897,7 +4108,7 @@ impl TermWindow {
     /// The view's position in pixels from the bottom of the history, and
     /// from the first line ever scrolled off, as [`Glide`] wants it.
     fn view_pos(&self) -> (i64, i64) {
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         let height = i64::from(self.renderer.cell().height);
         let from_bottom = screen.display_offset() as i64 * height + i64::from(screen.scroll_px());
         (
@@ -3910,25 +4121,25 @@ impl TermWindow {
     /// ends at its target, at an end of the history, or when anything else
     /// moved the view.
     fn step_glide(&mut self) {
-        let Some(mut glide) = self.glide.take() else {
+        let Some(mut glide) = self.tab.glide.take() else {
             return;
         };
         if !glide.follows(self.view_pos(), 0)
-            || self.term.screen().is_alt_screen()
-            || self.hints.is_some()
+            || self.tab.term.screen().is_alt_screen()
+            || self.tab.hints.is_some()
         {
             return;
         }
         let (delta, done) = glide.step(Instant::now());
         let before = self.view_pos();
         let height = self.renderer.cell().height;
-        self.term.screen_mut().scroll_pixels(delta, height);
-        self.term.screen_mut().take_dirty();
+        self.tab.term.screen_mut().scroll_pixels(delta, height);
+        self.tab.term.screen_mut().take_dirty();
         let view = self.view_pos();
         // Short of where it should be: the end of the history.
         if glide.follows(view, delta) && !done {
             glide.set_view(view);
-            self.glide = Some(glide);
+            self.tab.glide = Some(glide);
             // The next step needs a frame, even when this one moved nothing.
             self.dirty = true;
         } else if view != before {
@@ -3938,7 +4149,7 @@ impl TermWindow {
 
     /// Scrolls the history by the pixels a touchpad moved.
     fn scroll_pixels(&mut self, axis: &AxisScroll) {
-        let accum = &mut self.scroll_accum.pixels;
+        let accum = &mut self.tab.scroll_accum.pixels;
         if axis.stop {
             *accum = 0.0;
         }
@@ -3950,19 +4161,20 @@ impl TermWindow {
             return;
         }
         let cell_height = self.renderer.cell().height;
-        self.term
+        self.tab
+            .term
             .screen_mut()
             .scroll_pixels(pixels as i64, cell_height);
-        if self.term.screen_mut().take_dirty() {
+        if self.tab.term.screen_mut().take_dirty() {
             self.request_redraw();
         }
     }
 
     fn copy(&mut self, shared: &mut Shared) {
-        let Some(selection) = self.selection.filter(|s| !s.is_empty()) else {
+        let Some(selection) = self.tab.selection.filter(|s| !s.is_empty()) else {
             return;
         };
-        self.copy_text(shared, selection.text(self.term.screen()));
+        self.copy_text(shared, selection.text(self.tab.term.screen()));
     }
 
     /// Puts `text` on the clipboard, and says what was copied.
@@ -4025,10 +4237,10 @@ impl TermWindow {
     /// Offers the selection as the primary selection, which a middle click
     /// pastes (here or in other applications).
     fn set_primary(&mut self, shared: &mut Shared) {
-        let Some(selection) = self.selection.filter(|s| !s.is_empty()) else {
+        let Some(selection) = self.tab.selection.filter(|s| !s.is_empty()) else {
             return;
         };
-        let text = selection.text(self.term.screen());
+        let text = selection.text(self.tab.term.screen());
         self.set_primary_text(shared, text);
     }
 
@@ -4275,7 +4487,7 @@ impl TermWindow {
     }
 
     fn paste_text(&mut self, text: &str) {
-        let bytes = input::encode_paste(text, self.term.screen().modes.bracketed_paste);
+        let bytes = input::encode_paste(text, self.tab.term.screen().modes.bracketed_paste);
         self.scroll_to_bottom();
         self.send(&bytes);
     }
@@ -4304,14 +4516,15 @@ impl TermWindow {
         }
 
         let theme = Theme::from_config(new);
-        self.term
-            .screen_mut()
-            .set_default_colors(theme.default_colors());
-        self.term
-            .screen_mut()
-            .set_default_cursor_style(cursor_style(new));
-        // Redrawn below, as in `apply_size`.
-        self.term.screen_mut().take_dirty();
+        let tab_bar = |c: &Config| (c.window.tab_bar, c.window.tab_bar_position);
+        relayout |= tab_bar(old) != tab_bar(new);
+        for tab in std::iter::once(&mut self.tab).chain(&mut self.others) {
+            let screen = tab.term.screen_mut();
+            screen.set_default_colors(theme.default_colors());
+            screen.set_default_cursor_style(cursor_style(new));
+            // Redrawn below, as in `apply_size`.
+            screen.take_dirty();
+        }
         self.update_blink();
         self.renderer.set_theme(theme);
 
@@ -4329,7 +4542,7 @@ impl TermWindow {
             blur.destroy();
         }
         if (&old.url, &old.files) != (&new.url, &new.files) {
-            self.hovered_link = None;
+            self.tab.hovered_link = None;
         }
 
         if relayout {
@@ -4372,7 +4585,7 @@ impl TermWindow {
                 after_length,
             } => self.ime.set_delete(before_length, after_length),
             Event::Done { .. } => {
-                if let Some(search) = &mut self.search
+                if let Some(search) = &mut self.tab.search
                     && self.close_dialog.is_none()
                 {
                     // The query is the text being edited, not the screen.
@@ -4381,7 +4594,10 @@ impl TermWindow {
                     self.search_step(direction, /* inclusive= */ true);
                 } else {
                     let bytes = self.ime.done();
-                    if self.vi.is_some() || self.hints.is_some() || self.close_dialog.is_some() {
+                    if self.tab.vi.is_some()
+                        || self.tab.hints.is_some()
+                        || self.close_dialog.is_some()
+                    {
                         // Vi mode, hints and the dialog take keys, not text,
                         // and the program isn't the one being typed to.
                     } else if !bytes.is_empty() {
@@ -4408,25 +4624,25 @@ impl TermWindow {
         let Some(text_input) = self.text_input.clone() else {
             return;
         };
-        let screen = self.term.screen();
+        let screen = self.tab.term.screen();
         let (row, col) = screen.cursor();
-        let surrounding = match &self.search {
+        let surrounding = match &self.tab.search {
             // The search bar is what is typed into; the IME deletes from it.
             Some(search) => Surrounding::at_end(&search.query),
             None => Surrounding::from_row(&screen.grid().rows[row], screen.input_start(), col),
         };
         // The preedit moves left when it doesn't fit before the line end,
         // and the input method's window goes with it.
-        let col = match (&self.search, &self.ime.preedit) {
+        let col = match (&self.tab.search, &self.ime.preedit) {
             (None, Some(preedit)) => renderer::preedit_column(preedit, col, screen.cols()),
             _ => col,
         };
         let cell = self.renderer.cell();
-        let pad = self.padding();
+        let (left, top) = self.grid_origin();
         let logical = |px: u32| (f64::from(px) / self.scale) as i32;
         let rect = (
-            logical(pad + col as u32 * cell.width),
-            logical(pad + self.scroll_px() + row as u32 * cell.height),
+            logical(left + col as u32 * cell.width),
+            logical(top + self.scroll_px() + row as u32 * cell.height),
             logical(cell.width).max(1),
             logical(cell.height).max(1),
         );
@@ -4435,9 +4651,10 @@ impl TermWindow {
         // the multiplexer reports its pane's prompt (OSC 7700;password).
         // The search bar, vi mode and the dialog take keys themselves, so they
         // never are.
-        let own_input = self.search.is_some() || self.vi.is_some() || self.close_dialog.is_some();
+        let own_input =
+            self.tab.search.is_some() || self.tab.vi.is_some() || self.close_dialog.is_some();
         let content = Content::new(
-            self.pty.password_input() || screen.password_prompt(),
+            self.tab.pty.password_input() || screen.password_prompt(),
             own_input,
         );
         if !force
@@ -4806,13 +5023,32 @@ impl App {
     /// whether any does, for the loop not to sleep.
     fn take_streams(&mut self) -> bool {
         let mut streaming = false;
+        let shared = &mut self.shared;
         for window in &mut self.windows {
-            if window.pty_reader.streaming() {
-                window.read_pty(&mut self.shared);
+            let ids: Vec<TabId> = std::iter::once(&window.tab)
+                .chain(&window.others)
+                .filter(|t| t.pty_reader.streaming())
+                .map(|t| t.id)
+                .collect();
+            for id in ids {
+                window.with_tab(id, |window| window.read_pty(shared));
                 streaming = true;
             }
         }
         streaming
+    }
+
+    /// Runs `f` on tab `tab` of window `window`, if both are still there;
+    /// see [`TermWindow::with_tab`].
+    fn with_tab(
+        &mut self,
+        window: WindowId,
+        tab: TabId,
+        f: impl FnOnce(&mut TermWindow, &mut Shared),
+    ) {
+        if let Some((shared, window)) = self.split(window) {
+            window.with_tab(tab, |window| f(window, shared));
+        }
     }
 
     /// Carries out what windows asked for, and closes the windows that are
@@ -4826,6 +5062,11 @@ impl App {
                         log::warn!("cannot open a new window: {e}");
                     }
                 }
+            }
+        }
+        for window in &mut self.windows {
+            if window.close_exited_tabs() {
+                window.exit = true;
             }
         }
         while let Some(i) = self.windows.iter().position(|w| w.exit) {
@@ -4855,9 +5096,13 @@ impl App {
                 text_input.commit();
             }
         }
+        let tab = std::mem::take(&mut window.others);
+        for tab in tab {
+            window.drop_tab(tab);
+        }
         // The writer holds a copy of the pty's descriptor, which must close,
         // as does the pty reader, dropped with the window.
-        for token in [window.pty_source.take(), window.pty_writer.take()]
+        for token in [window.tab.pty_source.take(), window.tab.pty_writer.take()]
             .into_iter()
             .flatten()
         {
@@ -5245,7 +5490,7 @@ impl App {
             return;
         };
         let reply = format!("\x1b]99;{report}\x1b\\");
-        let written = window.pty.write_response(reply.as_bytes());
+        let written = window.tab.pty.write_response(reply.as_bytes());
         window.finish_send(written);
     }
 
@@ -5493,7 +5738,7 @@ impl KeyboardHandler for App {
         {
             window.write_clipboard(shared, write);
         }
-        if window.term.screen().modes.focus_events {
+        if window.tab.term.screen().modes.focus_events {
             window.send(b"\x1b[I");
         }
         window.request_redraw();
@@ -5709,13 +5954,13 @@ impl TermWindow {
         match &event.kind {
             PointerEventKind::Motion { time }
             | PointerEventKind::Press { time, .. }
-            | PointerEventKind::Release { time, .. } => self.detail.time = *time,
+            | PointerEventKind::Release { time, .. } => self.tab.detail.time = *time,
             // The event that only names the source has no time.
-            PointerEventKind::Axis { time, .. } if *time != 0 => self.detail.time = *time,
+            PointerEventKind::Axis { time, .. } if *time != 0 => self.tab.detail.time = *time,
             _ => {}
         }
         if !self.detailed_mouse() {
-            self.detail.inside = false;
+            self.tab.detail.inside = false;
         }
         // Any pointer event shows a pointer that typing hid. Entering sets
         // the shape below, and leaving hands the pointer to another surface.
@@ -5729,25 +5974,33 @@ impl TermWindow {
         {
             log::debug!("cannot set cursor: {e}");
         }
+        if self.tab_bar_event(shared, conn, event) {
+            return;
+        }
         if matches!(event.kind, PointerEventKind::Motion { .. }) {
-            if shared.modifiers.ctrl || self.hovered_link.is_some() {
+            if shared.modifiers.ctrl || self.tab.hovered_link.is_some() {
                 // Motion within a cell can't change the link under it.
                 let cell = self.point_at(event.position);
-                if self.hover_cell != Some(cell) {
-                    self.hover_cell = Some(cell);
+                if self.tab.hover_cell != Some(cell) {
+                    self.tab.hover_cell = Some(cell);
                     self.update_hovered_link(shared);
                 }
             } else {
                 // Not tracked: the cell it was in tells nothing once Ctrl
                 // is pressed again.
-                self.hover_cell = None;
+                self.tab.hover_cell = None;
             }
         }
         match &event.kind {
             PointerEventKind::Enter { .. } => {
                 self.pointer_inside = true;
+                let icon = if self.pointer_over_bar {
+                    CursorIcon::Default
+                } else {
+                    CursorIcon::Text
+                };
                 if let Some(pointer) = &shared.pointer
-                    && let Err(e) = pointer.set_cursor(conn, CursorIcon::Text)
+                    && let Err(e) = pointer.set_cursor(conn, icon)
                 {
                     log::debug!("cannot set cursor: {e}");
                 }
@@ -5757,25 +6010,26 @@ impl TermWindow {
                 self.pointer_inside = false;
                 // Leaving with a button held means the compositor took the
                 // grab, so the release won't come: report it now.
-                if self.detail.inside {
-                    while let Some(button) = self.held_buttons.pop() {
-                        let count = self.detail.count(button);
+                if self.tab.detail.inside {
+                    while let Some(button) = self.tab.held_buttons.pop() {
+                        let count = self.tab.detail.count(button);
                         let release = DetailedKind::Release {
                             button: button.number(),
                             count,
                         };
                         self.send_detailed(shared, release, None);
                     }
-                    self.detail.inside = false;
+                    self.tab.detail.inside = false;
                     self.send_detailed(shared, DetailedKind::Leave, None);
                 }
                 self.update_hovered_link(shared);
             }
-            PointerEventKind::Motion { .. } if self.mark_sweep.is_some() => {
+            PointerEventKind::Motion { .. } if self.tab.mark_sweep.is_some() => {
                 self.extend_selection_to(event.position);
             }
-            PointerEventKind::Motion { .. } if self.ctrl_press.is_some() => {
+            PointerEventKind::Motion { .. } if self.tab.ctrl_press.is_some() => {
                 let press = self
+                    .tab
                     .ctrl_press
                     .as_ref()
                     .expect("checked by the match guard");
@@ -5786,18 +6040,22 @@ impl TermWindow {
                 // The file system is only looked at once the press becomes
                 // a drag: it may be slow (a network mount).
                 if dx.hypot(dy) >= DRAG_THRESHOLD {
-                    let press = self.ctrl_press.take().expect("checked by the match guard");
+                    let press = self
+                        .tab
+                        .ctrl_press
+                        .take()
+                        .expect("checked by the match guard");
                     let point = self.point_at(press.position);
                     self.drag_from(shared, point, press.serial, Lookup::Gather);
                 }
             }
             // A drag that started as a selection stays one, even if
             // Shift goes up on the way.
-            PointerEventKind::Motion { .. } if self.selecting => {
+            PointerEventKind::Motion { .. } if self.tab.selecting => {
                 self.extend_selection_to(event.position);
             }
             PointerEventKind::Motion { .. } if self.reporting_mouse(shared) => {
-                let held = self.held_buttons.last().copied();
+                let held = self.tab.held_buttons.last().copied();
                 self.report_mouse(shared, MouseAction::Motion(held), event.position);
             }
             // The dialog is in front of everything that takes clicks.
@@ -5810,19 +6068,20 @@ impl TermWindow {
             {
                 shared.last_serial = *serial;
                 let button = mouse_button(*button).expect("checked by the match guard");
-                self.held_buttons.retain(|&held| held != button);
-                self.held_buttons.push(button);
-                self.mouse_cell = None;
+                self.tab.held_buttons.retain(|&held| held != button);
+                self.tab.held_buttons.push(button);
+                self.tab.mouse_cell = None;
                 self.report_mouse(shared, MouseAction::Press(button), event.position);
             }
             // A release always follows a reported press, even if Shift
             // went down in between.
             PointerEventKind::Release { button, .. }
-                if mouse_button(*button).is_some_and(|b| self.held_buttons.contains(&b)) =>
+                if mouse_button(*button).is_some_and(|b| self.tab.held_buttons.contains(&b)) =>
             {
-                self.held_buttons
+                self.tab
+                    .held_buttons
                     .retain(|&held| Some(held) != mouse_button(*button));
-                self.mouse_cell = None;
+                self.tab.mouse_cell = None;
                 self.report_mouse(
                     shared,
                     MouseAction::Release(
@@ -5838,7 +6097,7 @@ impl TermWindow {
                 ..
             } => {
                 if let Some(source) = source {
-                    self.detail.source = Some(match source {
+                    self.tab.detail.source = Some(match source {
                         AxisSource::Wheel => 1,
                         AxisSource::Finger => 2,
                         AxisSource::Continuous => 3,
@@ -5852,15 +6111,15 @@ impl TermWindow {
                 button: BTN_LEFT,
                 serial,
                 time,
-            } if self.hovered_link.is_some() => {
+            } if self.tab.hovered_link.is_some() => {
                 shared.last_serial = *serial;
                 // A double click opens it once.
                 let again = self
                     .last_link_click
                     .is_some_and(|last| time.wrapping_sub(last) <= DOUBLE_CLICK_MS);
                 self.last_link_click = Some(*time);
-                self.ctrl_press = Some(CtrlPress {
-                    link: self.hovered_link.clone().filter(|_| !again),
+                self.tab.ctrl_press = Some(CtrlPress {
+                    link: self.tab.hovered_link.clone().filter(|_| !again),
                     serial: *serial,
                     position: event.position,
                 });
@@ -5870,15 +6129,19 @@ impl TermWindow {
                 button: BTN_LEFT,
                 serial,
                 ..
-            } if shared.modifiers.shift && self.shift_mark.is_some() => {
+            } if shared.modifiers.shift && self.tab.shift_mark.is_some() => {
                 shared.last_serial = *serial;
-                let mark = self.shift_mark.take().expect("checked by the match guard");
+                let mark = self
+                    .tab
+                    .shift_mark
+                    .take()
+                    .expect("checked by the match guard");
                 let point = self.cell_start(self.point_at(event.position));
                 let (start, end) = (mark.min(point), mark.max(point));
-                self.selection = Some(Selection::span(start, end, Unit::Word));
-                self.selecting = false;
-                self.shift_press = false;
-                self.last_click = None;
+                self.tab.selection = Some(Selection::span(start, end, Unit::Word));
+                self.tab.selecting = false;
+                self.tab.shift_press = false;
+                self.tab.last_click = None;
                 self.request_redraw();
             }
             PointerEventKind::Press {
@@ -5889,13 +6152,13 @@ impl TermWindow {
                 shared.last_serial = *serial;
                 // A plain click cancels a Shift+click mark; a Shift+click
                 // that isn't dragged sets one (on release).
-                self.shift_press = shared.modifiers.shift;
+                self.tab.shift_press = shared.modifiers.shift;
                 if !shared.modifiers.shift {
-                    self.shift_mark = None;
+                    self.tab.shift_mark = None;
                 }
                 let point = self.point_at(event.position);
                 // A fourth click starts over as a single click.
-                let clicks = match self.last_click {
+                let clicks = match self.tab.last_click {
                     Some((last, at, n))
                         if at == point && time.wrapping_sub(last) <= DOUBLE_CLICK_MS =>
                     {
@@ -5903,22 +6166,22 @@ impl TermWindow {
                     }
                     _ => 1,
                 };
-                self.last_click = Some((*time, point, clicks));
+                self.tab.last_click = Some((*time, point, clicks));
                 let output = (clicks == 2 && shared.modifiers.ctrl)
                     .then(|| self.output_selection(point))
                     .flatten();
-                let screen = self.term.screen();
+                let screen = self.tab.term.screen();
                 let selection = match clicks {
                     2 if output.is_some() => output,
                     2 => Selection::word(screen, point, &self.config.terminal.word_delimiters),
                     3 => Some(Selection::line(screen, point)),
                     _ => None,
                 };
-                self.selection = Some(selection.unwrap_or_else(|| Selection::new(point)));
-                self.selecting = true;
+                self.tab.selection = Some(selection.unwrap_or_else(|| Selection::new(point)));
+                self.tab.selecting = true;
                 // A double or triple Ctrl+click selects; only a single one
                 // may drag.
-                self.ctrl_press = (shared.modifiers.ctrl && clicks == 1).then_some(CtrlPress {
+                self.tab.ctrl_press = (shared.modifiers.ctrl && clicks == 1).then_some(CtrlPress {
                     link: None,
                     serial: *serial,
                     position: event.position,
@@ -5935,18 +6198,18 @@ impl TermWindow {
                 if matches!(self.fs_wait, Some((_, FsWait::Drag { .. }))) {
                     self.cancel_fs_wait();
                 }
-                let ctrl_press = self.ctrl_press.take();
+                let ctrl_press = self.tab.ctrl_press.take();
                 let ctrl_pressed = ctrl_press.is_some();
                 if let Some(link) = ctrl_press.and_then(|press| press.link) {
                     self.open_link(shared, &link);
                 }
-                self.selecting = false;
-                if let Some(selection) = self.selection.filter(|s| s.is_empty()) {
-                    self.selection = None;
-                    if std::mem::take(&mut self.shift_press) {
-                        self.shift_mark = Some(self.cell_start(selection.range().0));
+                self.tab.selecting = false;
+                if let Some(selection) = self.tab.selection.filter(|s| s.is_empty()) {
+                    self.tab.selection = None;
+                    if std::mem::take(&mut self.tab.shift_press) {
+                        self.tab.shift_mark = Some(self.cell_start(selection.range().0));
                     } else if !ctrl_pressed
-                        && let Some((_, point, 1)) = self.last_click
+                        && let Some((_, point, 1)) = self.tab.last_click
                         // The view may have scrolled since the press.
                         && point == self.point_at(event.position)
                     {
@@ -5975,17 +6238,21 @@ impl TermWindow {
             } if shared.modifiers.ctrl => {
                 shared.last_serial = *serial;
                 let point = self.point_at(event.position);
-                self.mark_sweep = Some(point);
-                self.selection = Some(Selection::new(point));
-                self.selecting = false;
+                self.tab.mark_sweep = Some(point);
+                self.tab.selection = Some(Selection::new(point));
+                self.tab.selecting = false;
                 self.request_redraw();
             }
             PointerEventKind::Release {
                 button: BTN_RIGHT, ..
-            } if self.mark_sweep.is_some() => {
-                let start = self.mark_sweep.take().expect("checked by the match guard");
+            } if self.tab.mark_sweep.is_some() => {
+                let start = self
+                    .tab
+                    .mark_sweep
+                    .take()
+                    .expect("checked by the match guard");
                 let end = self.point_at(event.position);
-                self.selection = None;
+                self.tab.selection = None;
                 self.mark_files(shared, start, end, Lookup::Gather);
                 self.request_redraw();
             }
@@ -6111,6 +6378,422 @@ impl TermWindow {
 }
 
 /// The reportable button for a Linux input button code.
+impl TermWindow {
+    /// Runs `f` with tab `id` in `tab`, swapping it in for the time being
+    /// if it isn't shown. `None` if the window has no such tab.
+    fn with_tab<R>(&mut self, id: TabId, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if self.tab.id == id {
+            return Some(f(self));
+        }
+        let i = self.others.iter().position(|t| t.id == id)?;
+        std::mem::swap(&mut self.tab, &mut self.others[i]);
+        let was = std::mem::replace(&mut self.background, true);
+        let result = f(self);
+        self.background = was;
+        std::mem::swap(&mut self.tab, &mut self.others[i]);
+        if !self.background && std::mem::take(&mut self.bar_dirty) {
+            self.request_redraw();
+        }
+        Some(result)
+    }
+
+    /// Runs `f` on every tab, the one shown first.
+    fn for_each_tab(&mut self, mut f: impl FnMut(&mut Self)) {
+        f(self);
+        let ids: Vec<TabId> = self.others.iter().map(|t| t.id).collect();
+        for id in ids {
+            self.with_tab(id, &mut f);
+        }
+    }
+
+    /// Tab `id`, shown or not.
+    fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        std::iter::once(&mut self.tab)
+            .chain(&mut self.others)
+            .find(|t| t.id == id)
+    }
+
+    /// The ids of the tabs, in their order.
+    fn tab_ids(&self) -> Vec<TabId> {
+        let mut ids: Vec<TabId> = self.others.iter().map(|t| t.id).collect();
+        ids.insert(self.active, self.tab.id);
+        ids
+    }
+
+    /// The tabs in their order.
+    fn tabs_in_order(&self) -> impl Iterator<Item = &Tab> {
+        let (before, after) = self.others.split_at(self.active);
+        before.iter().chain(std::iter::once(&self.tab)).chain(after)
+    }
+
+    /// Opens a tab after the one shown, in the directory of what runs in
+    /// the foreground there, and shows it.
+    fn new_tab(&mut self) {
+        let cwd = self.tab.pty.foreground_cwd();
+        if let Some(dir) = &cwd {
+            log::info!("opening a new tab in {}", dir.display());
+        }
+        let id = TabId(self.next_tab);
+        let spawn = TabSpawn {
+            cwd,
+            ..TabSpawn::default()
+        };
+        let cell = self.renderer.cell();
+        let opened = open_tab(
+            &self.loop_handle,
+            &self.config,
+            (self.id, id),
+            spawn,
+            self.grid_size(),
+            cell,
+        );
+        let tab = match opened {
+            Ok(tab) => tab,
+            Err(e) => {
+                log::warn!("cannot open a new tab: {e}");
+                self.show_notice(format!("Cannot open a tab: {e}"));
+                return;
+            }
+        };
+        self.next_tab = self.next_tab.wrapping_add(1);
+        self.leave_tab();
+        let old = std::mem::replace(&mut self.tab, tab);
+        self.others.insert(self.active, old);
+        self.active += 1;
+        self.enter_tab();
+        // The bar may have come, and the new tab's size depends on it.
+        self.apply_size();
+    }
+
+    /// Shows the tab at `index` among all tabs.
+    fn show_tab(&mut self, index: usize) {
+        if index == self.active || index >= self.tab_count() {
+            return;
+        }
+        self.leave_tab();
+        let taken = if index < self.active {
+            index
+        } else {
+            index - 1
+        };
+        let shown = self.others.remove(taken);
+        let old = std::mem::replace(&mut self.tab, shown);
+        let place = if self.active < index {
+            self.active
+        } else {
+            self.active - 1
+        };
+        self.others.insert(place, old);
+        self.active = index;
+        self.enter_tab();
+    }
+
+    /// Moves the tab shown to `index` among all tabs; the others keep
+    /// their order.
+    fn move_tab(&mut self, index: usize) {
+        let index = index.min(self.tab_count() - 1);
+        if index != self.active {
+            self.active = index;
+            self.request_redraw();
+        }
+    }
+
+    /// Before another tab is shown: what belonged to showing this one ends.
+    fn leave_tab(&mut self) {
+        let tab = &mut self.tab;
+        tab.hovered_link = None;
+        tab.hover_cell = None;
+        tab.ctrl_press = None;
+        tab.selecting = false;
+        tab.glide = None;
+        tab.mark_sweep = None;
+        self.cancel_fs_wait();
+        if self.focused && self.tab.term.screen().modes.focus_events {
+            self.send(b"\x1b[O");
+        }
+    }
+
+    /// After another tab is put in `tab`: shows it, with its title.
+    fn enter_tab(&mut self) {
+        self.tab.activity = false;
+        // A synchronized update held for the drawing of another tab.
+        self.tab.sync_hold = None;
+        if self.focused && self.tab.term.screen().modes.focus_events {
+            self.send(b"\x1b[I");
+        }
+        self.show_tab_title();
+        self.update_blink();
+        self.update_text_input(/* force= */ true);
+        self.request_redraw();
+    }
+
+    /// Makes the window's title that of the tab shown.
+    fn show_tab_title(&mut self) {
+        if self.title_fixed {
+            return;
+        }
+        let title = if self.tab.title.is_empty() {
+            self.config.window.title.clone()
+        } else {
+            self.tab.title.clone()
+        };
+        if title == self.title {
+            return;
+        }
+        if let Some(frame) = &mut self.frame {
+            frame.set_title(title.clone());
+        }
+        self.window.set_title(title.clone());
+        self.title = title;
+    }
+
+    /// Asks to close tab `id`, first asking whether to if a program runs
+    /// in it; the last tab closes the window.
+    fn request_close_tab(&mut self, id: TabId) {
+        if self.tab_count() == 1 {
+            return self.request_close();
+        }
+        let program = self
+            .with_tab(id, |window| window.running_program())
+            .flatten();
+        match program {
+            Some(name) => {
+                self.closing_tab = Some(id);
+                self.close_dialog = Some(vec![
+                    "Close this tab?".into(),
+                    format!("{name} is still running."),
+                    String::new(),
+                    "Enter: close  Escape: cancel".into(),
+                ]);
+                self.request_redraw();
+            }
+            None => self.close_tab(id),
+        }
+    }
+
+    /// The name of the program that closing `tab` would end, if the config
+    /// asks to confirm that.
+    fn running_program(&self) -> Option<String> {
+        if !self.config.window.confirm_close {
+            return None;
+        }
+        let program = self.tab.pty.foreground()?;
+        ends_program(&program, self.tab.runs_command)
+            .then(|| program.name.unwrap_or_else(|| "A program".into()))
+    }
+
+    /// Closes tab `id` at once, showing the next one if it was shown. The
+    /// last tab is left for the window to close with.
+    fn close_tab(&mut self, id: TabId) {
+        if self.tab_count() == 1 {
+            if self.tab.id == id {
+                self.exit = true;
+            }
+            return;
+        }
+        let tab = if self.tab.id == id {
+            self.leave_tab();
+            let next = self.active.min(self.others.len() - 1);
+            let shown = self.others.remove(next);
+            let old = std::mem::replace(&mut self.tab, shown);
+            self.active = next;
+            self.enter_tab();
+            old
+        } else {
+            let Some(i) = self.others.iter().position(|t| t.id == id) else {
+                return;
+            };
+            if i < self.active {
+                self.active -= 1;
+            }
+            self.others.remove(i)
+        };
+        self.drop_tab(tab);
+        // The bar may have gone.
+        self.apply_size();
+    }
+
+    /// Removes the loop sources of a tab taken out of the window. The
+    /// writer holds a copy of the pty's descriptor, which must close, as
+    /// does the pty reader, dropped with the tab.
+    fn drop_tab(&self, mut tab: Tab) {
+        for token in [tab.pty_source.take(), tab.pty_writer.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.loop_handle.remove(token);
+        }
+    }
+
+    /// Closes the tabs whose child hung up. Returns whether that was the
+    /// last one, which the window closes with.
+    fn close_exited_tabs(&mut self) -> bool {
+        loop {
+            let exited = self.tabs_in_order().find(|t| t.exit).map(|t| t.id);
+            let Some(id) = exited else {
+                return false;
+            };
+            if self.tab_count() == 1 {
+                return true;
+            }
+            self.close_tab(id);
+        }
+    }
+
+    /// What the tab bar shows, if it is shown: its layout and each tab's
+    /// label, whether it is the one shown and whether it had output.
+    fn tab_bar_labels(&self) -> Option<(tabs::Layout, Vec<renderer::TabLabel>)> {
+        if self.bar_height() == 0 {
+            return None;
+        }
+        let cell = self.renderer.cell();
+        let layout = tabs::Layout::new(
+            self.tab_count(),
+            self.physical_size(),
+            cell.height,
+            self.scale,
+            self.config.window.tab_bar_position,
+        );
+        let active = self.active;
+        let labels = self
+            .tabs_in_order()
+            .zip(&layout.tabs)
+            .enumerate()
+            .map(|(i, (tab, rect))| {
+                let cells = ((rect.text.end - rect.text.start) / cell.width as f32).max(0.0);
+                let program = tab.pty.foreground().and_then(|f| f.name);
+                let label = tabs::label(&tab.title, program.as_deref(), i);
+                renderer::TabLabel {
+                    text: tabs::fit(&label, cells as usize),
+                    active: i == active,
+                    activity: tab.activity,
+                }
+            })
+            .collect();
+        Some((layout, labels))
+    }
+
+    /// A button press at `pos` (surface-local): whether the tab bar took it.
+    fn tab_bar_press(&mut self, button: u32, pos: (f64, f64)) -> bool {
+        let Some(layout) = &self.tab_bar else {
+            return false;
+        };
+        let pixel = (pos.0 * self.scale, pos.1 * self.scale);
+        let Some(hit) = layout.hit(pixel) else {
+            return false;
+        };
+        let ids = self.tab_ids();
+        match (button, hit) {
+            (BTN_LEFT, tabs::Hit::Tab(i)) => {
+                self.show_tab(i);
+                self.tab_press = Some(tabs::Press {
+                    x: pixel.0,
+                    scale: self.scale,
+                    dragging: false,
+                });
+            }
+            (BTN_LEFT, tabs::Hit::Close(i)) => self.request_close_tab(ids[i]),
+            (BTN_MIDDLE, tabs::Hit::Tab(i) | tabs::Hit::Close(i)) => {
+                self.request_close_tab(ids[i]);
+            }
+            (BTN_LEFT, tabs::Hit::NewTab) => self.new_tab(),
+            _ => {}
+        }
+        true
+    }
+
+    /// A pointer event for the tab bar: presses and wheel turns on it, and
+    /// motion and the release while a tab is pressed. Returns whether it
+    /// was the bar's.
+    fn tab_bar_event(
+        &mut self,
+        shared: &mut Shared,
+        conn: &Connection,
+        event: &PointerEvent,
+    ) -> bool {
+        let pixel = (event.position.0 * self.scale, event.position.1 * self.scale);
+        let leaving = matches!(event.kind, PointerEventKind::Leave { .. });
+        let hit = self
+            .tab_bar
+            .as_ref()
+            .and_then(|layout| layout.hit(pixel))
+            .filter(|_| !leaving);
+        let over = hit.is_some();
+        // Hover shows close buttons and highlights, as long as no tab is
+        // being dragged.
+        let hover = hit.filter(|_| self.tab_press.is_none_or(|p| !p.dragging));
+        if hover != self.tab_hover {
+            self.tab_hover = hover;
+            self.request_redraw();
+        }
+        // The arrow over the bar, the text cursor over the terminal.
+        if over != self.pointer_over_bar && !leaving {
+            self.pointer_over_bar = over;
+            let icon = if over {
+                CursorIcon::Default
+            } else {
+                self.text_cursor()
+            };
+            if let Some(pointer) = &shared.pointer
+                && let Err(e) = pointer.set_cursor(conn, icon)
+            {
+                log::debug!("cannot set cursor: {e}");
+            }
+        }
+        if leaving {
+            self.pointer_over_bar = false;
+        }
+        match &event.kind {
+            PointerEventKind::Motion { .. } if self.tab_press.is_some() => {
+                self.tab_bar_motion(event.position)
+            }
+            PointerEventKind::Release { button, .. }
+                if *button == BTN_LEFT && self.tab_press.is_some() =>
+            {
+                self.tab_press = None;
+                true
+            }
+            PointerEventKind::Press { .. } | PointerEventKind::Axis { .. }
+                if !over || self.close_dialog.is_some() =>
+            {
+                false
+            }
+            PointerEventKind::Press { button, serial, .. } => {
+                shared.last_serial = *serial;
+                self.tab_bar_press(*button, event.position)
+            }
+            PointerEventKind::Axis { vertical, .. } => {
+                // Wheel notches step through the tabs; a touchpad's
+                // continuous scrolling would race through them.
+                if vertical.discrete != 0 || vertical.value120 != 0 {
+                    let by = if vertical.absolute > 0.0 { 1 } else { -1 };
+                    self.show_tab(tabs::step(self.active, by, self.tab_count()));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Pointer motion while a tab is pressed: drags it once it moves far
+    /// enough. Returns whether a press is under way.
+    fn tab_bar_motion(&mut self, pos: (f64, f64)) -> bool {
+        let x = pos.0 * self.scale;
+        let Some(press) = &mut self.tab_press else {
+            return false;
+        };
+        if press.motion(x)
+            && let Some(layout) = &self.tab_bar
+        {
+            let place = layout.drop_place(x);
+            if place != self.active {
+                self.move_tab(place);
+            }
+        }
+        true
+    }
+}
+
 fn mouse_button(code: u32) -> Option<MouseButton> {
     match code {
         BTN_LEFT => Some(MouseButton::Left),
@@ -6450,7 +7133,7 @@ impl App {
             && drag.marks
             && let Some(window) = self.window_mut(drag.window)
         {
-            window.file_marks.clear();
+            window.tab.file_marks.clear();
             window.request_redraw();
         }
         drop(drag);
