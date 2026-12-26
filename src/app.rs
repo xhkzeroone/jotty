@@ -544,6 +544,29 @@ struct Shared {
     ime_focus: Option<WindowId>,
 }
 
+/// How long the name of what runs in a tab is kept before it is looked up
+/// again.
+const PROGRAM_NAME_TTL: Duration = Duration::from_secs(1);
+
+impl Tab {
+    /// The name of what runs in the tab's foreground, looked up at most
+    /// once in [`PROGRAM_NAME_TTL`]; `None` while the tab has a title.
+    fn program_name(&self) -> Option<String> {
+        if !self.title.trim().is_empty() {
+            return None;
+        }
+        let mut cached = self.program.borrow_mut();
+        match &*cached {
+            Some((when, name)) if when.elapsed() < PROGRAM_NAME_TTL => name.clone(),
+            _ => {
+                let name = self.pty.foreground().and_then(|f| f.name);
+                *cached = Some((Instant::now(), name.clone()));
+                name
+            }
+        }
+    }
+}
+
 /// Identifies a tab within its window, for loop sources that refer back to
 /// it after it may have moved or closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -559,6 +582,10 @@ struct Tab {
     exit: bool,
     /// Output came while the tab wasn't shown.
     activity: bool,
+    /// The name of what runs in the foreground, for a tab without a title,
+    /// and when it was looked up: the bar is drawn far more often than
+    /// that changes, and looking it up reads `/proc`.
+    program: RefCell<Option<(Instant, Option<String>)>>,
     term: Terminal,
     pty: Pty,
     /// The loop source woken by `pty_reader`, removed when the tab
@@ -1037,6 +1064,7 @@ fn open_tab(
         title: String::new(),
         exit: false,
         activity: false,
+        program: RefCell::new(None),
         term,
         pty,
         pty_source: Some(pty_source),
@@ -6661,8 +6689,7 @@ impl TermWindow {
             .enumerate()
             .map(|(i, (tab, rect))| {
                 let cells = ((rect.text.end - rect.text.start) / cell.width as f32).max(0.0);
-                let program = tab.pty.foreground().and_then(|f| f.name);
-                let label = tabs::label(&tab.title, program.as_deref(), i);
+                let label = tabs::label(&tab.title, tab.program_name().as_deref(), i);
                 renderer::TabLabel {
                     text: tabs::fit(&label, cells as usize),
                     active: i == active,
